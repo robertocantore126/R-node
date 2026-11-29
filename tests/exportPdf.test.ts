@@ -141,7 +141,10 @@ describe("vector editor surfaces", () => {
       colorOf: id => ({ fill: id === text.id ? "transparent" : "#ffffff", text: "#111111" }) });
     const content = (await pageStreams(out.blob)).join("\n");
     // Only root -> board is a tree connector; inner nodes are freely positioned.
-    expect(content.match(/ c S/g)).toHaveLength(1);
+    // A branch is a stroked curve (" c S"), or with tapered branches (the
+    // default) a filled ribbon closed with " c h f": count both forms.
+    const connectors = (content.match(/ c S/g) ?? []).length + (content.match(/ c h f/g) ?? []).length;
+    expect(connectors).toBe(1);
     expect(content).not.toContain("0.5 0.5 0.5 rg");
   });
 

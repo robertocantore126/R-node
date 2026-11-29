@@ -1,7 +1,8 @@
 import "fake-indexeddb/auto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Renderer } from "../src/render/renderer";
 import { THEMES, lighten } from "../src/render/theme";
+import { resetVisualFlags, setVisualFlags } from "../src/render/visualFlags";
 import type { MindNode, Sheet } from "../src/core/types";
 import { EditorStore } from "../src/editor/store";
 import { DocumentModel } from "../src/core/doc";
@@ -135,7 +136,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/**
+ * The fill ladder below (root, vivid main, soft child, white) is what topics
+ * wear with the accent strip off, and always in a theme with tinted topics.
+ * With the strip on (the default since the visual polish) an uncoloured topic
+ * from depth 2 down is white with a coloured strip instead: that default has
+ * its own describe at the end of the ladder tests.
+ */
+function withoutAccentStrip(): void {
+  beforeEach(() => {
+    setVisualFlags({ accentStrip: false });
+  });
+  afterEach(() => {
+    resetVisualFlags();
+  });
+}
+
 describe("depth decides the default fill (resolveFill)", () => {
+  withoutAccentStrip();
   it("root, main, child and grandchild each get their own level", () => {
     const r = makeRenderer();
     const s = stateOf(makeSheet());
@@ -174,6 +192,7 @@ describe("depth decides the default fill (resolveFill)", () => {
 });
 
 describe("one hue per branch", () => {
+  withoutAccentStrip();
   it("nodes in the same branch share one branchIndex across depths", () => {
     const sheet = makeSheet();
     const r = makeRenderer();
@@ -194,6 +213,7 @@ describe("one hue per branch", () => {
 });
 
 describe("inheritance by fixed ladder: denso → schiarito → white", () => {
+  withoutAccentStrip();
   it("a coloured root is worn by the main topics (denso), lightened for their children, white from the grandchildren down", () => {
     const sheet = makeSheet();
     sheet.nodes.root.style.fill = "#ff8800";
@@ -248,6 +268,28 @@ describe("inheritance by fixed ladder: denso → schiarito → white", () => {
     const r = makeRenderer();
     const s = stateOf(sheet);
     expect(r.nodeColors(s, "a1x")!.fill).toBe(THEMES.light.deepFill);
+  });
+});
+
+describe("accent strip (the default): white topics from depth 2 down", () => {
+  beforeEach(() => {
+    resetVisualFlags();
+  });
+
+  it("an uncoloured child or grandchild is white; root and main topics keep their colour", () => {
+    const r = makeRenderer();
+    const s = stateOf(makeSheet());
+    expect(r.nodeColors(s, "root")!.fill).toBe(THEMES.light.rootFill);
+    expect(r.nodeColors(s, "a")!.fill).toBe(THEMES.light.branch[0]);
+    expect(r.nodeColors(s, "a1")!.fill).toBe(THEMES.light.deepFill);
+    expect(r.nodeColors(s, "a1x")!.fill).toBe(THEMES.light.deepFill);
+  });
+
+  it("a fill picked by hand still wins at any depth", () => {
+    const sheet = makeSheet();
+    sheet.nodes.a1.style.fill = "#123456";
+    const r = makeRenderer();
+    expect(r.nodeColors(stateOf(sheet), "a1")!.fill).toBe("#123456");
   });
 });
 

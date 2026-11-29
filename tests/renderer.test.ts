@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Renderer } from "../src/render/renderer";
 import type { GalleryItem, MindNode } from "../src/core/types";
 import { positionedImageSlots } from "../src/layout/measure";
 import { THEMES } from "../src/render/theme";
+import { resetVisualFlags, setVisualFlags } from "../src/render/visualFlags";
 import { DocumentModel } from "../src/core/doc";
 import type { RenderState } from "../src/render/renderer";
 import type { AssetStore } from "../src/persist/assets";
@@ -377,6 +378,16 @@ describe("resize", () => {
 });
 
 describe("the rings drawn around a topic", () => {
+  // The classic rectangular ring: what topics show with soft selection off,
+  // and what items inside a canvas always show. Soft selection (the default
+  // for topics) has its own describe below.
+  beforeEach(() => {
+    setVisualFlags({ softSelect: false });
+  });
+  afterEach(() => {
+    resetVisualFlags();
+  });
+
   /** A context that records the rectangles it is asked to stroke. */
   function recordingCtx(): { ctx: CanvasRenderingContext2D; rects: number[][] } {
     const rects: number[][] = [];
@@ -446,6 +457,82 @@ describe("the rings drawn around a topic", () => {
     expect(y).toBeLessThan(BOX.y);
     expect(x + w).toBeGreaterThan(BOX.x + BOX.w);
     expect(y + h).toBeGreaterThan(BOX.y + BOX.h);
+  });
+});
+
+describe("soft selection (the default for topics)", () => {
+  beforeEach(() => {
+    resetVisualFlags();
+  });
+
+  const BOX = { x: 100, y: 50, w: 160, h: 40 };
+
+  /** The shapes the renderer traces for a topic, and the plain rectangles it strokes. */
+  function drawn(over: Record<string, unknown>): { traced: { x: number; y: number; w: number; h: number }[]; strokeRects: number; strokes: number } {
+    let strokeRects = 0, strokes = 0;
+    const target: Record<string | symbol, unknown> = {};
+    const ctx = new Proxy(target, {
+      get(_t, p) {
+        if (p === "measureText") return (text: string) => ({ width: text.length * 8 });
+        if (p === "strokeRect") return () => void strokeRects++;
+        if (p === "stroke") return () => void strokes++;
+        return () => {};
+      },
+      set(_t, p, v) {
+        target[p] = v;
+        return true;
+      },
+    }) as unknown as CanvasRenderingContext2D;
+    vi.stubGlobal("document", { createElement: () => makeFakeCanvas(ctx) });
+    const renderer = new Renderer(makeFakeCanvas(ctx));
+    const traced: { x: number; y: number; w: number; h: number }[] = [];
+    const r = renderer as unknown as { traceShape: (c: unknown, p: { x: number; y: number; w: number; h: number }, ...rest: unknown[]) => void };
+    const orig = r.traceShape.bind(renderer);
+    r.traceShape = (c, p, ...rest) => {
+      traced.push({ x: p.x, y: p.y, w: p.w, h: p.h });
+      orig(c, p, ...rest);
+    };
+    const root = makeNode("root");
+    root.parentId = null;
+    root.childrenIds = ["a"];
+    const a = makeNode("a");
+    const sheet = {
+      sheetId: "s", title: "t",
+      structure: { structureType: "mindmap", orientation: "horizontal", padding: 18, compactMode: false, autoBalance: true, freePositioningBranches: false, allowManualPositioning: true, connectorStyle: "curved" },
+      rootNodeId: "root", nodes: { root, a },
+      relationships: [], boundaries: [], summaries: [], callouts: [], labels: [], zones: [], attachments: [], comments: [], presentation: {},
+    } as never;
+    const state = {
+      sheet, camera: { x: 0, y: 0, scale: 1 }, selection: new Set<string>(), editingId: null,
+      hoverId: null, drop: null, themeName: "light", viewW: 800, viewH: 600, rev: 1, ...over,
+    } as never;
+    const placed = { node: a, ...BOX, visible: true } as never;
+    (renderer as unknown as { drawNode: (t: unknown, p: never, s: never) => void }).drawNode(THEMES.light, placed, state);
+    return { traced, strokeRects, strokes };
+  }
+
+  const outside = (t: { x: number; y: number; w: number; h: number }): boolean =>
+    t.x < BOX.x && t.y < BOX.y && t.x + t.w > BOX.x + BOX.w && t.y + t.h > BOX.y + BOX.h;
+
+  it("a selected topic gets a ring that follows its shape, just outside the box", () => {
+    const sel = drawn({ selection: new Set(["a"]) });
+    const plain = drawn({});
+    expect(sel.traced.filter(outside).length).toBeGreaterThan(0);
+    expect(plain.traced.filter(outside)).toHaveLength(0);
+    expect(sel.strokes).toBeGreaterThan(plain.strokes);
+    expect(sel.strokeRects).toBe(0);
+  });
+
+  it("hover only tints the topic: no ring, so nothing jumps when it is clicked", () => {
+    const hover = drawn({ hoverId: "a" });
+    expect(hover.traced.filter(outside)).toHaveLength(0);
+    expect(hover.strokeRects).toBe(0);
+  });
+
+  it("a marquee preview draws the same ring as the selection", () => {
+    const marquee = drawn({ marqueeSel: new Set(["a"]) });
+    const sel = drawn({ selection: new Set(["a"]) });
+    expect(marquee.traced.filter(outside)).toEqual(sel.traced.filter(outside));
   });
 });
 
