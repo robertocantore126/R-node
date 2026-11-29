@@ -290,8 +290,8 @@ export interface Style {
   canvasNote?: string;
   /** Position relative to the parent inside a freeform topic. */
   freeformPosition?: { x: number; y: number };
-  /** A diagram item moved by hand: Tab's tree layout leaves it where it is
-   *  (its own children still follow it). */
+  /** Legacy (read by nothing): a Tab child once moved by hand. Tab children
+   *  now always take their slot in the tree layout, like mind-map topics. */
   diagramPinned?: boolean;
   /** When true on a freeform item, corner-resizing scales text size proportionally instead of only resizing the box. */
   freeTransform?: boolean;

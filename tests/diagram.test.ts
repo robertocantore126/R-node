@@ -132,18 +132,21 @@ describe("special topics in a diagram", () => {
     expect(overlaps(store, page)).toEqual([]);
   });
 
-  it("a shape that grows (gallery pictures, a resize) pushes its tree apart; a move does not", () => {
+  it("a shape that grows (gallery pictures, a resize) pushes its tree apart; a Tab child cannot be moved by hand", () => {
     const { store, page, first } = newDiagram();
     const b = store.diagramTab(first)!;
     const c = store.diagramTab(first)!;
     const nb = store.sheet.nodes[b];
     store.execOps([makeOp<Op & { type: "setStyle" }>("setStyle", { id: b, style: { ...nb.style, height: 400 }, prev: nb.style })]);
     expect(overlaps(store, page)).toEqual([]);
-    // Moving c by hand (it gets pinned) is not undone by any relayout.
+    // A Tab child has no place of its own (like a mind-map topic): moved by
+    // hand — even with an old "pinned" flag — it goes back to its slot.
     const nc = store.sheet.nodes[c];
-    const moved = { x: nc.style.freeformPosition!.x + 300, y: nc.style.freeformPosition!.y };
+    const slot = { ...nc.style.freeformPosition! };
+    const moved = { x: slot.x + 300, y: slot.y };
     store.execOps([makeOp<Op & { type: "setStyle" }>("setStyle", { id: c, style: { ...nc.style, freeformPosition: moved, diagramPinned: true }, prev: nc.style })]);
-    expect(store.sheet.nodes[c].style.freeformPosition).toEqual(moved);
+    expect(store.sheet.nodes[c].style.freeformPosition).toEqual(slot);
+    expect(overlaps(store, page)).toEqual([]);
   });
 
   it("Tab under a canvas, chart or code block makes plain text, not a copy of it", () => {

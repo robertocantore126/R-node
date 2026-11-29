@@ -1008,9 +1008,18 @@ export class EditorStore {
       const b = measureNode({ ...n, style: prev }, this.measurer, resolveForSize);
       return a.w !== b.w || a.h !== b.h;
     };
+    // A Tab child has no place of its own, like a mind-map topic: whatever
+    // moved it (a group drag, a nudge, an edge resize...), its tree is laid
+    // out again and it goes back to its slot in the column.
+    const treeIdx = pageId ? this.getDiagramTreeIndex() : null;
+    const movedTreeChild = (id: string, style: Style, prev: Style): boolean => {
+      if (!treeIdx?.parent.has(id)) return false;
+      const a = style.freeformPosition, b = prev.freeformPosition;
+      return !!a && (!b || a.x !== b.x || a.y !== b.y);
+    };
     const retitled = [
       ...ops.flatMap((op) =>
-        op.type === "setTitle" || (op.type === "setStyle" && (resizedBy(op.id, op.style, op.prev) || (!op.style.diagramPinned && !!op.prev.diagramPinned))) ? [op.id]
+        op.type === "setTitle" || (op.type === "setStyle" && (resizedBy(op.id, op.style, op.prev) || movedTreeChild(op.id, op.style, op.prev))) ? [op.id]
         // A Tab arrow drawn (a shape dragged onto a new parent): that tree.
         : op.type === "createRelationship" && op.relationship.tree ? [op.relationship.fromId]
         // A Tab arrow reconnected: the tree it left AND the one it joined.
@@ -3017,7 +3026,9 @@ export class EditorStore {
       }
     }
     const kidsOf = (nid: string): string[] => rawKids(nid).filter((k, i, all) => owner.get(k) === nid && all.indexOf(k) === i);
-    const isPinned = (k: string): boolean => k !== extra?.id && !!this.model.node(k)?.style.diagramPinned;
+    // Every Tab child takes its slot: hand-moved "pins" (older documents)
+    // no longer exempt a shape from the layout.
+    const isPinned = (_k: string): boolean => false;
     const posOf = new Map<string, { x: number; y: number }>();
     const local = (nid: string): { x: number; y: number } =>
       posOf.get(nid) ?? this.model.node(nid)?.style.freeformPosition ?? { x: FREEFORM_PADDING, y: FREEFORM_HEADER + FREEFORM_PADDING };
@@ -3403,8 +3414,8 @@ export class EditorStore {
    * page, joined to its parent by a draw.io arrow (a real, editable arrow
    * flagged `tree`), and the parent's whole tree is laid out again beside it:
    * one column per level, centred on its parent, 60 px between levels and
-   * 30 px between siblings. Shapes moved by hand (diagramPinned) stay put,
-   * their own children still follow them. One history entry for all of it.
+   * 30 px between siblings. Tab children have no place of their own: the
+   * layout always decides it, as for mind-map topics. One history entry for all of it.
    */
   diagramTab(parentId: string): string | null {
     const page = this.diagramPageId();
@@ -3773,11 +3784,18 @@ export class EditorStore {
       id, fromParentId: node.parentId, fromIndex: node.parentId ? this.model.requireNode(node.parentId).childrenIds.indexOf(id) : 0,
       toParentId: parentId, toIndex: parent.childrenIds.length,
     }));
+    // Diagram: a Tab child dragged within the page moves like a mind-map
+    // topic — it takes a new place in its parent's column (by where it was
+    // dropped) and the layout puts it there; it is never left where dropped.
+    if (internal && isDiagramPage(this.sheet, parentId) && this.getDiagramTreeIndex()?.parent.has(id)) {
+      const reorder = this.diagramReorderOps(id, y + measureNode(node, this.measurer, imageResolver(this.sheet)).h / 2);
+      if (reorder.length) this.execOps(reorder);
+      this.settleLayoutNow();
+      this.select(id);
+      return;
+    }
     const capture = (n: MindNode, offset: { x: number; y: number }): void => {
-      // A shape moved by hand on a diagram page is pinned: Tab's tree layout
-      // will not pull it back into its column.
-      const pin = n.id === id && isDiagramPage(this.sheet, parentId) ? { diagramPinned: true } : {};
-      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id: n.id, style: { ...n.style, freeformPosition: offset, ...pin }, prev: n.style }));
+      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id: n.id, style: { ...n.style, freeformPosition: offset }, prev: n.style }));
       if (internal || n.style.freeform) return;
       n.childrenIds.forEach((childId, index) => {
         const child = this.model.requireNode(childId);
@@ -4508,6 +4526,40 @@ export class EditorStore {
    * moved shape rides along by the same amount, like a drag. Returns the
    * extra ops; `styles` gets the pin added in place.
    */
+  /**
+   * Diagram: Tab child `id` dropped with its centre at page-world `centerY`:
+   * it moves to that place among its siblings (the column order is the order
+   * of the parent's Tab arrows). The arrows from the new slot on are
+   * re-created in the new order — same ids, one undo step — and execOps lays
+   * the tree out again. Empty when the order does not change.
+   */
+  private diagramReorderOps(id: string, centerY: number): Op[] {
+    const idx = this.getDiagramTreeIndex();
+    const up = idx?.parent.get(id);
+    if (!idx || !up) return [];
+    const page = this.model.requireNode(idx.pageId);
+    const sibs = idx.children.get(up) ?? [];
+    const resolve = imageResolver(this.sheet);
+    const others = sibs.filter((k) => k !== id);
+    const midOf = (k: string): number => {
+      const n = this.model.requireNode(k);
+      return page.position.y + (n.style.freeformPosition?.y ?? 0) + measureNode(n, this.measurer, resolve).h / 2;
+    };
+    const at = others.filter((k) => midOf(k) < centerY).length;
+    const order = [...others.slice(0, at), id, ...others.slice(at)];
+    const from = order.findIndex((k, i) => k !== sibs[i]);
+    if (from < 0) return [];
+    const arrowOf = (k: string): Relationship | undefined =>
+      this.sheet.relationships.find((r) => r.tree && r.fromId === up && r.toId === k);
+    const live = (ids: string[]): Relationship[] => ids.map(arrowOf).filter((r): r is Relationship => !!r);
+    // Deleted last-first, so the undo (inverses replayed last-first)
+    // re-creates them in their OLD order.
+    return [
+      ...live(sibs.slice(from)).reverse().map((r) => makeOp<Op & { type: "deleteRelationship" }>("deleteRelationship", { id: r.id, relationship: r })),
+      ...live(order.slice(from)).map((r) => makeOp<Op & { type: "createRelationship" }>("createRelationship", { relationship: r })),
+    ];
+  }
+
   private styleMoveOps(styles: Map<string, Style>): Op[] {
     const extra = this.diagramMoveOps(styles);
     const ops: Op[] = [];
@@ -4525,7 +4577,8 @@ export class EditorStore {
       if (!n || n.parentId !== idx.pageId) continue;
       const from = n.style.freeformPosition, to = style.freeformPosition;
       if (!from || !to || (from.x === to.x && from.y === to.y)) continue;
-      if (idx.parent.has(id)) styles.set(id, { ...style, diagramPinned: true });
+      // A Tab child's place is the layout's: the move is dropped.
+      if (idx.parent.has(id)) { styles.set(id, { ...style, freeformPosition: from }); continue; }
       const dx = to.x - from.x, dy = to.y - from.y;
       for (const fid of this.diagramFollowers(id)) {
         if (moved.has(fid)) continue;
@@ -4536,21 +4589,6 @@ export class EditorStore {
       }
     }
     return extra;
-  }
-
-  /** Diagram: let a hand-moved Tab child follow the tree layout again. */
-  unpinDiagramShapes(ids: string[] = this.state.selection): void {
-    const ops: Op[] = [];
-    for (const id of ids) {
-      const n = this.model.node(id);
-      if (!n?.style.diagramPinned) continue;
-      const { diagramPinned: _p, ...style } = n.style;
-      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style, prev: n.style }));
-    }
-    if (!ops.length) return;
-    // execOps lays the tree out again when a pin changes (same undo step).
-    this.execOps(ops);
-    this.settleLayoutNow();
   }
 
   /** Put the riding shapes back where they were before the drag. */
@@ -5215,15 +5253,12 @@ export class EditorStore {
     this.restoreBoundaryDrag(d);
     const ops: Op[] = [];
     if (dx !== 0 || dy !== 0) {
-      // Diagram: a Tab child moved without its tree parent is pinned there.
-      const idx = this.getDiagramTreeIndex();
-      const movingIds = new Set(d.freeform.map((f) => f.id));
+      // Diagram: a Tab child moved without its tree parent goes back to its
+      // slot (execOps lays its tree out again); with its parent it rides along.
       for (const f of d.freeform) {
-        const up = idx?.parent.get(f.id);
-        const pin = up && !movingIds.has(up) ? { diagramPinned: true } : {};
         ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", {
           id: f.id,
-          style: { ...f.orig, freeformPosition: { x: f.base.x + dx, y: f.base.y + dy }, ...pin },
+          style: { ...f.orig, freeformPosition: { x: f.base.x + dx, y: f.base.y + dy } },
           prev: f.orig,
         }));
       }
