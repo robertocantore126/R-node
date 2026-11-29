@@ -354,9 +354,28 @@ describe("nothing is created off the diagram paper", () => {
     store.moveIntoFreeform(first, page, paper.x + 200, paper.y + paper.h + 50);
     expect(store.diagramPaperRect()!.h).toBe(paper.h * 2);
     expect(store.createDiagramShape("rect", below.x, below.y)).not.toBeNull();
-    store.state.camera = { ...store.state.camera, x: paper.x + 5000, y: paper.y - 5000 };
+    const st = (store as unknown as { state: { camera: { x: number; y: number; scale: number } } }).state;
+    st.camera = { ...st.camera, x: paper.x + 5000, y: paper.y - 5000 };
     const id = store.createFreeformItem(page, undefined, undefined, "centre")!;
     const at = store.sheet.nodes[id].position, r = store.diagramPaperRect()!;
     expect(at.x >= r.x && at.x <= r.x + r.w && at.y >= r.y && at.y <= r.y + r.h).toBe(true);
+  });
+});
+
+describe("paste lands under the pointer", () => {
+  it("text pasted on the page goes where the pointer is, not the view centre", () => {
+    const { store, page } = newDiagram();
+    const st = (store as unknown as { state: { camera: { x: number; y: number; scale: number } } }).state;
+    st.camera = { x: 400, y: 500, scale: 1 };
+    // Pointer 100 px right of and 50 px above the middle of an 800x600 canvas.
+    store.setPointerScreen({ x: 500, y: 250, w: 800, h: 600 });
+    const id = store.createFreeformItem(page, undefined, undefined, "hello")!;
+    const n = store.sheet.nodes[id], p = store.sheet.nodes[page];
+    expect({ x: p.position.x + n.style.freeformPosition!.x + 60, y: p.position.y + n.style.freeformPosition!.y + 14 }).toEqual({ x: 500, y: 450 });
+    // Pointer off the canvas: back to the view centre.
+    store.setPointerScreen(null);
+    const id2 = store.createFreeformItem(page, undefined, undefined, "two")!;
+    const m = store.sheet.nodes[id2];
+    expect({ x: p.position.x + m.style.freeformPosition!.x + 60, y: p.position.y + m.style.freeformPosition!.y + 14 }).toEqual({ x: 400, y: 500 });
   });
 });

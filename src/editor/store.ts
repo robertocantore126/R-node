@@ -40,7 +40,7 @@ import { isEmptyRuns, nodeRuns, normalizeRuns, plainToRuns, runsEqual, runsToPla
 import { imageResolver, applyLayout, layoutSheet, LEVEL_GAP, LEVEL_GAP_ROOT, SIBLING_GAP, SIBLING_GAP_ROOT } from "../layout/mindmap";
 import { groupBoxes, type Box } from "../layout/groups";
 import { CHART_COLS, CHART_MAX_SIDE, CHART_ROWS, createCanvasTextMeasurer, fixedBoxWidthFor, galleryExtent, isFixedShapeBox, measureNode, MAX_IMAGE_W, MIN_TOPIC_W, type TextMeasurer } from "../layout/measure";
-import { centerOn, fitBounds, panBy, zoomAt, type Camera } from "../render/viewport";
+import { centerOn, fitBounds, panBy, screenToWorld, zoomAt, type Camera } from "../render/viewport";
 import { asGridPattern, asThemeName, isThemeDependentColor, THEME_ORDER, THEMES, type GridPattern, type ThemeName } from "../render/theme";
 import type { DropIndicator } from "../render/renderer";
 import { DocumentLoadError, documentLoadErrorLabel, LocalStorageAdapter, readForOverwrite, TauriStorageAdapter, type StorageAdapter } from "../persist/storage";
@@ -477,6 +477,8 @@ export class EditorStore {
   private pendingPastes = new Set<ReturnType<typeof setTimeout>>();
 
   private imageResizeState: { nodeId: string; original: Style } | null = null;
+  /** The pointer over the canvas (screen px + canvas size), or null when it left. No notify: it only places pastes. */
+  private pointerScreen: { x: number; y: number; w: number; h: number } | null = null;
   /** Canvas-backed measurer: layout and renderer agree on every topic size. */
   private measurer: TextMeasurer = createCanvasTextMeasurer();
 
@@ -2955,6 +2957,24 @@ export class EditorStore {
     return { x: Math.min(Math.max(x, r.x + m), r.x + r.w - m), y: Math.min(Math.max(y, r.y + m), r.y + r.h - m) };
   }
 
+  setPointerScreen(p: { x: number; y: number; w: number; h: number } | null): void {
+    this.pointerScreen = p;
+  }
+
+  /** The pointer in world units now (the camera may have moved since), or null when it is off the canvas. */
+  pointerWorld(): { x: number; y: number } | null {
+    const p = this.pointerScreen;
+    return p ? screenToWorld(this.state.camera, p.w, p.h, p.x, p.y) : null;
+  }
+
+  /** The pointer, when it is over the box of canvas `id` (its world rect). */
+  private pointerIn(id: string): { x: number; y: number } | null {
+    const at = this.pointerWorld(), n = this.model.node(id);
+    if (!at || !n) return null;
+    const w = n.style.width ?? 0, h = n.style.height ?? 0;
+    return at.x >= n.position.x && at.x <= n.position.x + w && at.y >= n.position.y && at.y <= n.position.y + h ? at : null;
+  }
+
   createDiagramShape(shape: FreeformShape, x: number, y: number): string | null {
     const page = this.diagramPageId();
     if (!page) return null;
@@ -3623,7 +3643,9 @@ export class EditorStore {
     // middle (16 + 24 px per existing item put it far off-screen).
     const onPage = isDiagramPage(this.sheet, parentId);
     if (onPage && x === undefined && y === undefined) {
-      ({ x, y } = this.clampToDiagramPaper(this.state.camera.x, this.state.camera.y));
+      // Under the pointer when it is over the paper (a paste), else the
+      // view's middle moved onto the paper.
+      ({ x, y } = this.pointerIn(parentId) ?? this.clampToDiagramPaper(this.state.camera.x, this.state.camera.y));
       if (!shape) { x -= 60; y -= 14; }
     } else if (onPage && x !== undefined && y !== undefined && this.offDiagramPaper(x, y)) {
       return null;
@@ -5769,7 +5791,12 @@ export class EditorStore {
       // thousands of pixels off screen on a big diagram.
       const PIC_W = 180;
       const picH = res.card.w > 0 ? Math.round((PIC_W * res.card.h) / res.card.w) : 120;
-      if (owner) {
+      // Under the pointer first (Ctrl+V with the mouse over the canvas): the
+      // picture is centred on it.
+      const under = this.pointerIn(owner ?? nodeId);
+      if (under) {
+        this.createFreeformItem(owner ?? nodeId, under.x - PIC_W / 2, under.y - picH / 2, "", res.card.id);
+      } else if (owner) {
         const { w } = measureNode(node, this.measurer, imageResolver(sheet));
         this.createFreeformItem(owner, node.position.x + w + 24, node.position.y, "", res.card.id);
       } else {

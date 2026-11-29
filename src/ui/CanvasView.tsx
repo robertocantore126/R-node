@@ -1353,6 +1353,9 @@ export function CanvasView(): JSX.Element {
     const s0 = store.getSnapshot();
     const drag = dragRef.current;
     const { x, y } = localPoint(e);
+    // Where Ctrl+V puts a picture: under the pointer (kept in screen space,
+    // so a zoom or pan before the paste still lands under it).
+    store.setPointerScreen({ x, y, w: sizeRef.current.w, h: sizeRef.current.h });
     const dx = x - drag.lastX;
     const dy = y - drag.lastY;
     drag.lastX = x;
@@ -2327,6 +2330,7 @@ export function CanvasView(): JSX.Element {
           if (e.pointerType === "touch") touchRef.current.up(e.pointerId, true);
         }}
         onPointerLeave={() => {
+          store.setPointerScreen(null);
           store.setHover(null);
           setResizeHover(false);
           setImgResizeHover(false);
