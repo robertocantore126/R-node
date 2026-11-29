@@ -360,6 +360,15 @@ function sameStyle(a: Style, b: Style): boolean {
   return ka.every((k) => JSON.stringify((a as Record<string, unknown>)[k]) === JSON.stringify((b as Record<string, unknown>)[k]));
 }
 
+/** The picture a payload carries when it is a copied picture (a slot image
+ *  or gallery cell, wrapped by copySelection as one "clipboard-image" node). */
+function clipboardPicture(payload: TopicClipboard): string | null {
+  const roots = payload.rootIds ?? [payload.rootId];
+  if (roots.length !== 1 || roots[0] !== "clipboard-image" || payload.nodes.length !== 1) return null;
+  const n = payload.nodes[0];
+  return n.childrenIds.length === 0 && typeof n.style?.image === "string" ? n.style.image : null;
+}
+
 export class EditorStore {
   private state: EditorState;
   private snap: EditorState;
@@ -5777,6 +5786,19 @@ export class EditorStore {
     const res = await this.importToCard(file);
     if (!res.ok) return { ok: false, reason: res.reason };
     if (this.sheet !== sheet || !this.model.node(nodeId)) return { ok: false, reason: "Target topic is no longer open" };
+    this.placeImageCard(nodeId, res.card, position);
+    trace.applied("drop:image", { bytes: res.card.bytes, w: res.card.w, h: res.card.h });
+    return { ok: true };
+  }
+
+  /**
+   * Put a picture that is already in the asset store where a paste or drop on
+   * `nodeId` puts it: into the item itself when it can hold one, else a free
+   * picture of its canvas (under the pointer, or just past the item).
+   */
+  private placeImageCard(nodeId: string, card: AttachmentInfo, position: ImageSlot = "top"): void {
+    const sheet = this.sheet;
+    const res = { card };
     const node = this.model.requireNode(nodeId);
     // Dropped or pasted on a shape inside a canvas, a picture goes INTO the
     // shape (top slot, above the text), as on a topic of the map. Only an
@@ -5807,8 +5829,6 @@ export class EditorStore {
         else this.createFreeformItem(nodeId, undefined, undefined, "", res.card.id);
       }
     } else this.attachImage(nodeId, res.card, position);
-    trace.applied("drop:image", { bytes: res.card.bytes, w: res.card.w, h: res.card.h });
-    return { ok: true };
   }
 
   /**
@@ -7658,6 +7678,27 @@ export class EditorStore {
       }
     }
     if (this.sheet !== sheet || !this.model.node(anchorNode.id)) return trace.ignored("paste", "destination changed");
+    // A copied or cut PICTURE (copySelection wraps it in a one-node payload)
+    // pastes like an image file: into the selected shape or topic, or under
+    // the pointer. Pasted as the node it is wrapped in, it landed next to
+    // where it was copied from, whatever was selected now.
+    const picture = clipboardPicture(payload);
+    if (picture) {
+      const target = this.imagePasteTarget(imageAnchorId);
+      const card = payload.attachments?.find((c) => c.id === picture) ?? sheet.attachments.find((c) => c.id === picture);
+      // Into a shape or topic that can hold it; on a canvas only when the
+      // pointer is over it. Otherwise (Ctrl+V right after Ctrl+C on a free
+      // picture) the node paste below drops a copy 24 px down-right.
+      const canvas = target ? (target.style.freeform ? target.id : freeformOwner(sheet, target.id)) : null;
+      const placeable = !!target && !target.style.gallery && (this.canTakePicture(target.id) || (!!canvas && !!this.pointerIn(canvas)));
+      if (target && card && placeable) {
+        this.placeImageCard(target.id, card);
+        this.settleLayoutNow();
+        trace.applied("paste:picture", { target: target.id, image: picture });
+        this.toast("Pasted picture");
+        return;
+      }
+    }
     const type: NodeType = anchorNode.type === "central" ? "main" : "subtopic";
     const ops: Op[] = [];
     const missing = (payload.attachments ?? []).filter((card) => !sheet.attachments.some((existing) => existing.id === card.id));

@@ -164,3 +164,38 @@ describe("diagram clipboard",()=>{
     expect(topicClipboardFromHtml("<p>External text</p>")).toBeNull();
   });
 });
+
+describe("a cut or copied picture pastes into the selected item",()=>{
+  it("cut from one shape, pasted with another selected: it moves into that shape, no new node",async()=>{
+    clipboard();const {store,board}=setup();
+    store.sheet.attachments.push({id:"pic",mime:"image/png",w:200,h:100,bytes:10,name:"pic.png"});
+    const a=store.createFreeformItem(board.id,board.position.x+80,board.position.y+100,"Table")!;
+    const b=store.createFreeformItem(board.id,board.position.x+400,board.position.y+300,"t2.micro")!;
+    store.setNodeImage(a,"pic","top");
+    const count=board.childrenIds.length;
+    store.selectImage(a);await store.cutSelection();
+    expect(store.doc.requireNode(a).style.image).toBeUndefined();
+    store.select(b);await store.paste();
+    expect(store.doc.requireNode(b).style.image).toBe("pic");
+    expect(board.childrenIds).toHaveLength(count);
+    validateSheet(store.sheet);
+    store.undo();expect(store.doc.requireNode(b).style.image).toBeUndefined();
+  });
+  it("with the pointer over the canvas and nothing that can hold it, it lands under the pointer",async()=>{
+    clipboard();const {store,board}=setup();
+    store.sheet.attachments.push({id:"pic",mime:"image/png",w:200,h:100,bytes:10,name:"pic.png"});
+    const a=store.createFreeformItem(board.id,board.position.x+80,board.position.y+100,"Table")!;
+    store.setNodeImage(a,"pic","top");
+    store.selectImage(a);await store.copySelection();
+    store.select(board.id);
+    const st=(store as unknown as {state:{camera:{x:number;y:number;scale:number}}}).state;
+    const bw=board.style.width??400, bh=board.style.height??300;
+    st.camera={x:board.position.x+bw/2,y:board.position.y+bh/2,scale:1};
+    store.setPointerScreen({x:400,y:300,w:800,h:600});
+    await store.paste();
+    const pic=store.doc.requireNode(store.getSnapshot().selection[0]);
+    expect(pic.style.image).toBe("pic");expect(pic.parentId).toBe(board.id);
+    // centred on the pointer = the camera centre
+    expect(Math.round(board.position.x+pic.style.freeformPosition!.x+90)).toBe(Math.round(st.camera.x));
+  });
+});
