@@ -702,10 +702,14 @@ export function slotSizes(
   // — otherwise it spilled out of the sides, and the text was measured at
   // the image's width but drawn at the box's, and lost its last lines.
   const s = n.style;
-  const fitW = s.width && s.height && s.freeformPosition && !isBarePicture(n)
-    ? Math.max(8, s.width - (s.padding ?? 10) * 2)
-    : Infinity;
-  const size = (id: string | undefined): SlotSize | null => {
+  const fixed = isFixedShapeBox(n);
+  const inner = fixed ? Math.max(8, s.width! - (s.padding ?? 10) * 2) : Infinity;
+  // Side images share the inner width with the text column: each side gets
+  // an equal part of what is left after the minimum text column, so a left
+  // AND a right picture never overlap or push the text past the border.
+  const sides = (s.imageLeft ? 1 : 0) + (s.imageRight ? 1 : 0);
+  const sideFit = fixed && sides > 0 ? Math.max(8, (inner - 24 - TEXT_INSET) / sides - IMAGE_GAP) : Infinity;
+  const size = (id: string | undefined, fitW: number): SlotSize | null => {
     if (!id || !resolveImage) return null;
     const att = resolveImage(id);
     if (!att || att.w <= 0) return null;
@@ -715,11 +719,35 @@ export function slotSizes(
     return { w, h };
   };
   return {
-    top: size(n.style.image),
-    bottom: size(n.style.imageBottom),
-    left: size(n.style.imageLeft),
-    right: size(n.style.imageRight),
+    top: size(n.style.image, inner),
+    bottom: size(n.style.imageBottom, inner),
+    left: size(n.style.imageLeft, sideFit),
+    right: size(n.style.imageRight, sideFit),
   };
+}
+
+/** A fixed box of a canvas (a diagram shape): width AND height set, not a bare picture. */
+export function isFixedShapeBox(n: MindNode): boolean {
+  const s = n.style;
+  return !!(s.width && s.height && s.freeformPosition && !isBarePicture(n));
+}
+
+/**
+ * The width a fixed shape box needs so its pictures show at their wanted
+ * (unclamped) size. The image resize grows the shape to this instead of
+ * clamping the picture at the old border, where the drag used to stop dead.
+ */
+export function fixedBoxWidthFor(
+  n: MindNode,
+  resolveImage: (id: string) => { w: number; h: number } | null,
+): number {
+  const s = n.style;
+  const pad = s.padding ?? 10;
+  const free = slotSizes({ ...n, style: { ...s, freeformPosition: undefined } }, resolveImage);
+  const ins = textInsets(free);
+  const side = ins.left + ins.right;
+  const mid = Math.max(free.top?.w ?? 0, free.bottom?.w ?? 0, side > 0 ? 24 + TEXT_INSET : 0);
+  return Math.ceil(mid + side + pad * 2);
 }
 
 export interface PositionedSlot {
@@ -1397,7 +1425,7 @@ function measureTopicUncached(
     // boxes, pictures, code, canvases and galleries keep their box exactly —
     // but an empty shape holding a picture grows to hold it too.
     const fixed = { w: style.width, h: style.height };
-    const empty = !n.title.trim() && !slots.top && !slots.bottom;
+    const empty = !n.title.trim() && !slots.top && !slots.bottom && !slots.left && !slots.right;
     if (empty || style.code || style.freeform || style.gallery || isBarePicture(n)) return fixed;
     const natural = measureTopicUncached({ ...n, style: { ...style, height: undefined } }, measurer, resolveImage, slots);
     return { w: style.width, h: Math.max(style.height, Math.ceil(natural.h)) };

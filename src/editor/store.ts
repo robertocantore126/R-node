@@ -20,7 +20,7 @@ import { guessCodeLang } from "../core/codeHighlight";
 import type { ShapeTemplate } from "./shapeLibrary";
 import { addRecentColor } from "./recentColors";
 import { quizClipText } from "./quizPrompts";
-import { studyOutline, studyRoots } from "../core/studyOutline";
+import { studyChildren, studyOutline, studyRoots } from "../core/studyOutline";
 import { flashcardsClipText } from "./flashcardPrompts";
 import { DocumentModel, nowIso, uid } from "../core/doc";
 import { History } from "../core/history";
@@ -39,7 +39,7 @@ import { aiExpandClipText } from "./aiTreePrompts";
 import { isEmptyRuns, nodeRuns, normalizeRuns, plainToRuns, runsEqual, runsToPlain, trimRuns } from "../core/text";
 import { imageResolver, applyLayout, layoutSheet, LEVEL_GAP, LEVEL_GAP_ROOT, SIBLING_GAP, SIBLING_GAP_ROOT } from "../layout/mindmap";
 import { groupBoxes, type Box } from "../layout/groups";
-import { CHART_COLS, CHART_MAX_SIDE, CHART_ROWS, createCanvasTextMeasurer, galleryExtent, measureNode, MAX_IMAGE_W, MIN_TOPIC_W, type TextMeasurer } from "../layout/measure";
+import { CHART_COLS, CHART_MAX_SIDE, CHART_ROWS, createCanvasTextMeasurer, fixedBoxWidthFor, galleryExtent, isFixedShapeBox, measureNode, MAX_IMAGE_W, MIN_TOPIC_W, type TextMeasurer } from "../layout/measure";
 import { centerOn, fitBounds, panBy, zoomAt, type Camera } from "../render/viewport";
 import { asGridPattern, asThemeName, isThemeDependentColor, THEME_ORDER, THEMES, type GridPattern, type ThemeName } from "../render/theme";
 import type { DropIndicator } from "../render/renderer";
@@ -904,6 +904,8 @@ export class EditorStore {
     const adoptCandidates = new Set<string>();
     const noPosCandidates = new Set<string>();
     const dirtyBoundsIds = new Set<string>();
+    const sizeTouched = new Set<string>();
+    const treeNeutralOps = new Set<string>(["setPosition", "createRelationship", "deleteRelationship", "setRelationship", "moveNode", "deleteNode", "createNode"]);
     let pageBoundsInvalid = false;
     const trackOp = (op: Op): void => {
       if (!pageId) return;
@@ -959,7 +961,15 @@ export class EditorStore {
         let cur: MindNode | undefined = this.sheet.nodes[touched]
           ?? ("parentId" in op && typeof op.parentId === "string" ? this.sheet.nodes[op.parentId] : undefined);
         for (let hops = 0; cur && hops < 10000; hops++) {
-          if (cur.parentId === pageId) { dirtyBoundsIds.add(cur.id); break; }
+          if (cur.parentId === pageId) {
+            dirtyBoundsIds.add(cur.id);
+            // A picture put in / taken out of a shape, or anything changed
+            // INSIDE a shape (an item of a container shape...), can resize
+            // it: its tree is laid out again (it used to keep its old
+            // place and overlap its siblings).
+            if (op.type === "setNodeImage" || (cur.id !== touched && !treeNeutralOps.has(op.type))) sizeTouched.add(cur.id);
+            break;
+          }
           cur = cur.parentId ? this.sheet.nodes[cur.parentId] : undefined;
         }
       }
@@ -988,21 +998,28 @@ export class EditorStore {
     // A shape whose text or look changed may have grown (a longer title, a
     // gallery that took pictures, a resize, a bigger font): its tree is laid
     // out again. A move alone (position, pin) is not a change of size.
-    const moveOnly = new Set<string>(["freeformPosition", "diagramPinned"]);
-    const resizedBy = (style: Style, prev: Style): boolean => {
-      for (const k of new Set([...Object.keys(style), ...Object.keys(prev)])) {
-        if (moveOnly.has(k)) continue;
-        if (JSON.stringify((style as Record<string, unknown>)[k]) !== JSON.stringify((prev as Record<string, unknown>)[k])) return true;
-      }
-      return false;
+    // Only a change of the MEASURED size counts: a fill, stroke or opacity
+    // change used to relayout the tree and snap hand-placed shapes back.
+    const resolveForSize = pageId ? imageResolver(this.sheet) : null;
+    const resizedBy = (id: string, style: Style, prev: Style): boolean => {
+      const n = this.sheet.nodes[id];
+      if (!n || !resolveForSize || n.parentId !== pageId) return false;
+      const a = measureNode({ ...n, style }, this.measurer, resolveForSize);
+      const b = measureNode({ ...n, style: prev }, this.measurer, resolveForSize);
+      return a.w !== b.w || a.h !== b.h;
     };
     const retitled = [
       ...ops.flatMap((op) =>
-        op.type === "setTitle" || (op.type === "setStyle" && resizedBy(op.style, op.prev)) ? [op.id]
+        op.type === "setTitle" || (op.type === "setStyle" && (resizedBy(op.id, op.style, op.prev) || (!op.style.diagramPinned && !!op.prev.diagramPinned))) ? [op.id]
         // A Tab arrow drawn (a shape dragged onto a new parent): that tree.
         : op.type === "createRelationship" && op.relationship.tree ? [op.relationship.fromId]
+        // A Tab arrow reconnected: the tree it left AND the one it joined.
+        : op.type === "setRelationship" && (op.relationship.tree || op.prev.tree)
+          && (op.relationship.fromId !== op.prev.fromId || op.relationship.toId !== op.prev.toId)
+          ? [op.prev.fromId, op.relationship.fromId, op.relationship.toId]
         : []),
       ...lostChildOf.filter((id) => this.sheet.nodes[id]),
+      ...sizeTouched,
     ];
     this.adoptIntoDiagramPage((op) => {
       inverses.push(applyWithInverse(this.sheet, op));
@@ -2412,8 +2429,8 @@ export class EditorStore {
     // title is edited like any other (see startEdit). With one of a chart's
     // boxes selected the box is the target, and typing is not a rename.
     if (this.state.gallerySel) return trace.ignored("paste-to-edit:trigger", "a gallery cell is selected", { nodeId: node.id });
-    if (node.style.code || (node.style.gallery && !node.style.gallery.chart) || node.style.freeform) {
-      const why = node.style.freeform ? "double click the canvas to add text" : node.style.code ? "code topic is read-only" : "gallery topic is a grid of pictures";
+    if (node.style.code || (node.style.gallery && !node.style.gallery.chart) || node.style.freeform || node.style.titleAt) {
+      const why = node.style.freeform ? "double click the canvas to add text" : node.style.code ? "code topic is read-only" : node.style.titleAt ? "a top/bottom label is renamed in the Inspector" : "gallery topic is a grid of pictures";
       return trace.ignored("paste-to-edit:trigger", why, { nodeId: node.id });
     }
     trace.applied("paste-to-edit:trigger", {
@@ -2758,8 +2775,8 @@ export class EditorStore {
   private sideOfRoot(node: MindNode): -1 | 1 {
     const root = this.model.rootNode;
     if (!root || root.id === node.id) return 1;
-    const rootCx = root.position.x + measureNode(root, this.measurer).w / 2;
-    const nodeCx = node.position.x + measureNode(node, this.measurer).w / 2;
+    const rootCx = root.position.x + measureNode(root, this.measurer, imageResolver(this.sheet)).w / 2;
+    const nodeCx = node.position.x + measureNode(node, this.measurer, imageResolver(this.sheet)).w / 2;
     return nodeCx >= rootCx ? 1 : -1;
   }
 
@@ -2767,7 +2784,7 @@ export class EditorStore {
     const base = parent.position;
     if (parent.style.freeform || freeformOwner(this.sheet, parent.id)) return { x: base.x + 24, y: base.y + 60, manual: false };
     const st = this.sheet.structure;
-    const pSize = measureNode(parent, this.measurer);
+    const pSize = measureNode(parent, this.measurer, imageResolver(this.sheet));
     const estimatedW = 140;
     const central = parent.type === "central";
     const levelGap = central ? LEVEL_GAP_ROOT : LEVEL_GAP;
@@ -2801,7 +2818,7 @@ export class EditorStore {
       if (treeParent && this.model.node(treeParent)?.parentId === page) id = this.diagramTab(treeParent);
       else {
         const at = node.style.freeformPosition ?? { x: FREEFORM_PADDING, y: FREEFORM_HEADER + FREEFORM_PADDING };
-        const h = measureNode(node, this.measurer).h;
+        const h = measureNode(node, this.measurer, imageResolver(this.sheet)).h;
         id = uid("n");
         const pageNode = this.model.requireNode(page);
         this.execOps([makeOp<Op & { type: "createNode" }>("createNode", {
@@ -2987,39 +3004,48 @@ export class EditorStore {
     const sizeOf = (nid: string): { w: number; h: number } =>
       extra && nid === extra.id ? extra.size : measureNode(this.model.requireNode(nid), this.measurer, resolve);
     const idx = extra?.kids ? null : this.getDiagramTreeIndex();
-    const kidsOf = extra?.kids ?? ((nid: string): string[] => idx?.children.get(nid) ?? []);
+    const rawKids = extra?.kids ?? ((nid: string): string[] => idx?.children.get(nid) ?? []);
+    // Each shape belongs to ONE column: the first parent that reaches it
+    // breadth-first. Duplicate Tab parents (a DAG from reconnected arrows)
+    // and loops used to count it twice and miscentre the column.
+    const owner = new Map<string, string>([[rootId, ""]]);
+    for (let q = [rootId], i = 0; i < q.length && i < 100000; i++) {
+      for (const k of rawKids(q[i])) {
+        if (owner.has(k)) continue;
+        owner.set(k, q[i]);
+        q.push(k);
+      }
+    }
+    const kidsOf = (nid: string): string[] => rawKids(nid).filter((k, i, all) => owner.get(k) === nid && all.indexOf(k) === i);
+    const isPinned = (k: string): boolean => k !== extra?.id && !!this.model.node(k)?.style.diagramPinned;
     const posOf = new Map<string, { x: number; y: number }>();
     const local = (nid: string): { x: number; y: number } =>
       posOf.get(nid) ?? this.model.node(nid)?.style.freeformPosition ?? { x: FREEFORM_PADDING, y: FREEFORM_HEADER + FREEFORM_PADDING };
     const heights = new Map<string, number>();
-    const subtreeH = (nid: string, trail: Set<string>): number => {
+    // A pinned (hand-moved) child stands where it was put: it takes no room
+    // in its parent's column, so no gap is left where it used to be.
+    const subtreeH = (nid: string): number => {
       const hit = heights.get(nid);
       if (hit !== undefined) return hit;
-      if (trail.has(nid)) return 0;
-      const next = new Set(trail).add(nid);
-      const kids = kidsOf(nid).filter((k) => !next.has(k));
-      const col = kids.reduce((a, k) => a + subtreeH(k, next), 0) + DIAGRAM_SIBLING * Math.max(0, kids.length - 1);
+      heights.set(nid, sizeOf(nid).h);
+      const kids = kidsOf(nid).filter((k) => !isPinned(k));
+      const col = kids.reduce((a, k) => a + subtreeH(k), 0) + DIAGRAM_SIBLING * Math.max(0, kids.length - 1);
       const h = Math.max(sizeOf(nid).h, col);
       heights.set(nid, h);
       return h;
     };
-    const placed = new Set<string>();
     const place = (nid: string): void => {
-      if (placed.has(nid)) return;
-      placed.add(nid);
       const at = local(nid), sz = sizeOf(nid);
-      const kids = kidsOf(nid).filter((k) => !placed.has(k));
-      if (kids.length === 0) return;
-      const trail = new Set<string>([nid]);
-      const total = kids.reduce((a, k) => a + subtreeH(k, trail), 0) + DIAGRAM_SIBLING * (kids.length - 1);
+      const kids = kidsOf(nid);
+      const col = kids.filter((k) => !isPinned(k));
+      const total = col.reduce((a, k) => a + subtreeH(k), 0) + DIAGRAM_SIBLING * Math.max(0, col.length - 1);
       let y = at.y + sz.h / 2 - total / 2;
-      for (const k of kids) {
-        const kh = subtreeH(k, trail), ks = sizeOf(k);
-        const pinned = k !== extra?.id && !!this.model.node(k)?.style.diagramPinned;
-        if (!pinned) posOf.set(k, { x: Math.round(at.x + sz.w + DIAGRAM_LEVEL), y: Math.round(y + kh / 2 - ks.h / 2) });
-        place(k);
+      for (const k of col) {
+        const kh = subtreeH(k), ks = sizeOf(k);
+        posOf.set(k, { x: Math.round(at.x + sz.w + DIAGRAM_LEVEL), y: Math.round(y + kh / 2 - ks.h / 2) });
         y += kh + DIAGRAM_SIBLING;
       }
+      for (const k of kids) place(k);
     };
     place(rootId);
     return posOf;
@@ -3117,7 +3143,7 @@ export class EditorStore {
         const moved = this.model.requireNode(childId);
         apply(makeOp<Op & { type: "setStyle" }>("setStyle", {
           id: childId,
-          style: { ...moved.style, freeformPosition: { x: pAt.x + measureNode(parent, this.measurer).w + DIAGRAM_LEVEL, y: pAt.y } },
+          style: { ...moved.style, freeformPosition: { x: pAt.x + measureNode(parent, this.measurer, imageResolver(this.sheet)).w + DIAGRAM_LEVEL, y: pAt.y } },
           prev: moved.style,
         }));
         apply(makeOp<Op & { type: "createRelationship" }>("createRelationship", {
@@ -3150,7 +3176,7 @@ export class EditorStore {
     for (const cid of toCheckPos) {
       const c = this.model.node(cid);
       if (!c || c.parentId !== page || c.style.freeformPosition) continue;
-      const sz = measureNode(c, this.measurer);
+      const sz = measureNode(c, this.measurer, imageResolver(this.sheet));
       const cam = this.state.camera;
       apply(makeOp<Op & { type: "setStyle" }>("setStyle", {
         id: cid,
@@ -3327,6 +3353,10 @@ export class EditorStore {
     const idx = this.getDiagramTreeIndex();
     if (!idx || childId === parentId) return false;
     if (this.model.node(childId)?.parentId !== idx.pageId || this.model.node(parentId)?.parentId !== idx.pageId) return false;
+    // A container (a nested canvas) or a frame is a place to DROP a shape
+    // into, not a Tab parent: the container drop must win.
+    const target = this.model.node(parentId)!.style;
+    if (target.freeform || target.frame) return false;
     if (idx.children.get(parentId)?.includes(childId)) return false;
     return !this.diagramFollowers(childId).includes(parentId);
   }
@@ -3353,6 +3383,14 @@ export class EditorStore {
         },
       }),
       ...(child.style.diagramPinned ? [makeOp<Op & { type: "setStyle" }>("setStyle", { id: childId, style: unpinned, prev: child.style })] : []),
+      // Its pinned descendants rejoin the layout too, or they stay stranded
+      // where they were with long arrows across the page.
+      ...this.diagramFollowers(childId).flatMap((fid) => {
+        const f = this.model.requireNode(fid);
+        if (!f.style.diagramPinned) return [];
+        const { diagramPinned: _p, ...st } = f.style;
+        return [makeOp<Op & { type: "setStyle" }>("setStyle", { id: fid, style: st, prev: f.style })];
+      }),
     ]);
     this.settleLayoutNow();
     this.select(childId);
@@ -3427,6 +3465,9 @@ export class EditorStore {
     // Diagram: Tab on a shape of the page grows the diagram's tree; the
     // selection stays on the parent, so repeated Tab adds siblings.
     const page = this.diagramPageId();
+    // Nothing selected on a diagram: there is no shape to grow from (it used
+    // to drop a mind-map "Main Topic" on the page).
+    if (page && node.id === page) return this.toast("Select a shape to add a child to it");
     if (page && node.parentId === page) {
       this.diagramTab(node.id);
       return;
@@ -3524,11 +3565,21 @@ export class EditorStore {
     const parent = this.model.node(parentId);
     if (!parent?.style.freeform) return null;
     const id = uid("n"), offset = parent.childrenIds.length * 24;
+    // The diagram page has no header and grows any direction: no dead band
+    // at its top or left, and an item with no place goes to the view's
+    // middle (16 + 24 px per existing item put it far off-screen).
+    const onPage = isDiagramPage(this.sheet, parentId);
+    if (onPage && x === undefined && y === undefined) {
+      x = this.state.camera.x; y = this.state.camera.y;
+      if (!shape) { x -= 60; y -= 14; }
+    }
     const size = shape ? FREEFORM_SHAPE_SIZES[shape] : null;
     const cx = x === undefined || !size ? x : x - size.w / 2;
     const cy = y === undefined || !size ? y : y - size.h / 2;
-    const px = Math.max(FREEFORM_PADDING, (cx ?? parent.position.x + FREEFORM_PADDING + offset) - parent.position.x);
-    const py = Math.max(FREEFORM_HEADER + FREEFORM_PADDING, (cy ?? parent.position.y + FREEFORM_HEADER + FREEFORM_PADDING + offset) - parent.position.y);
+    const rawX = (cx ?? parent.position.x + FREEFORM_PADDING + offset) - parent.position.x;
+    const rawY = (cy ?? parent.position.y + FREEFORM_HEADER + FREEFORM_PADDING + offset) - parent.position.y;
+    const px = onPage ? Math.round(rawX) : Math.max(FREEFORM_PADDING, rawX);
+    const py = onPage ? Math.round(rawY) : Math.max(FREEFORM_HEADER + FREEFORM_PADDING, rawY);
     const look: Partial<Style> = imageId
       ? { image: imageId, imageWidth: 180, shape: "none" }
       : size && shape
@@ -3933,6 +3984,19 @@ export class EditorStore {
   promote(): void {
     const node = this.selectionNode;
     if (!node || !node.parentId) return;
+    // Diagram: up one level of the Tab tree (onto the grandparent's column);
+    // a first-level child is let go as a free shape.
+    const idx = this.getDiagramTreeIndex();
+    if (idx && node.parentId === idx.pageId) {
+      const up = idx.parent.get(node.id);
+      if (!up) return this.toast("Already at top level");
+      const grand = idx.parent.get(up);
+      if (grand) { this.diagramReparent(node.id, grand); return; }
+      const arrows = this.sheet.relationships.filter((r) => r.tree && r.toId === node.id);
+      this.execOps(arrows.map((r) => makeOp<Op & { type: "deleteRelationship" }>("deleteRelationship", { id: r.id, relationship: r })));
+      this.settleLayoutNow();
+      return;
+    }
     const parent = this.model.requireNode(node.parentId);
     if (!parent.parentId) {
       this.toast("Already at top level");
@@ -3957,6 +4021,15 @@ export class EditorStore {
   demote(): void {
     const node = this.selectionNode;
     if (!node || !node.parentId) return;
+    // Diagram: becomes the Tab child of the sibling above it in its column.
+    const tree = this.getDiagramTreeIndex();
+    if (tree && node.parentId === tree.pageId) {
+      const up = tree.parent.get(node.id);
+      const col = up ? tree.children.get(up) ?? [] : [];
+      const at = col.indexOf(node.id);
+      if (at > 0) this.diagramReparent(node.id, col[at - 1]);
+      return;
+    }
     const parent = this.model.requireNode(node.parentId);
     const idx = parent.childrenIds.indexOf(node.id);
     if (idx <= 0) return;
@@ -4071,8 +4144,17 @@ export class EditorStore {
     // would dangle otherwise). Undo of the batch restores them.
     const deletedSet = new Set<string>();
     for (const id of toDelete) for (const sid of this.model.subtreeIds(id)) deletedSet.add(sid);
+    // A member already missing counts as gone too (groups left behind by
+    // earlier one-by-one deletes, before members were pruned).
+    const gone = (m: string): boolean => deletedSet.has(m) || !this.sheet.nodes[m];
     for (const g of this.sheet.boundaries) {
-      if (g.memberIds.length > 0 && g.memberIds.every((m) => deletedSet.has(m))) {
+      // Some members deleted: drop them from the group, or deleting the rest
+      // one by one never empties it and it lingers as a zombie box.
+      if (g.memberIds.some(gone) && !g.memberIds.every(gone)) {
+        ops.push(makeOp<Op & { type: "setGroup" }>("setGroup", { id: g.id, group: { ...g, memberIds: g.memberIds.filter((m) => !gone(m)) }, prev: g }));
+        continue;
+      }
+      if (g.memberIds.length > 0 && g.memberIds.every(gone)) {
         for (const r of this.sheet.relationships) {
           if (!claimedRels.has(r.id) && (r.fromId === g.id || r.toId === g.id)) {
             claimedRels.add(r.id);
@@ -4083,7 +4165,11 @@ export class EditorStore {
       }
     }
     for (const s of this.sheet.summaries) {
-      if (s.memberIds.length > 0 && s.memberIds.every((m) => deletedSet.has(m))) {
+      if (s.memberIds.some(gone) && !s.memberIds.every(gone)) {
+        ops.push(makeOp<Op & { type: "setSummary" }>("setSummary", { id: s.id, summary: { ...s, memberIds: s.memberIds.filter((m) => !gone(m)) }, prev: s }));
+        continue;
+      }
+      if (s.memberIds.length > 0 && s.memberIds.every(gone)) {
         ops.push(makeOp<Op & { type: "deleteSummary" }>("deleteSummary", { id: s.id, summary: s }));
       }
     }
@@ -4328,7 +4414,7 @@ export class EditorStore {
         const parent = this.model.requireNode(this.sheet.rootNodeId);
         const layout = layoutSheet(this.sheet, false, this.measurer);
         const rootCx = layout.positions.get(this.sheet.rootNodeId)?.x ?? parent.position.x;
-        let desiredIndex = worldX < (rootCx + measureNode(parent, this.measurer).w / 2) ? parent.childrenIds.length : 0;
+        let desiredIndex = worldX < (rootCx + measureNode(parent, this.measurer, imageResolver(this.sheet)).w / 2) ? parent.childrenIds.length : 0;
         // adjust for current index
         const curIdx = parent.childrenIds.indexOf(draggedId);
         if (curIdx >= 0 && curIdx < desiredIndex) desiredIndex = desiredIndex - 1;
@@ -4413,6 +4499,58 @@ export class EditorStore {
       }
     }
     return out;
+  }
+
+  /**
+   * Diagram: page shapes being moved by a command (align, distribute, nudge,
+   * Inspector X/Y) as { id → new style }. A moved Tab CHILD is pinned (the
+   * next relayout would snap it back otherwise) and the Tab subtree of every
+   * moved shape rides along by the same amount, like a drag. Returns the
+   * extra ops; `styles` gets the pin added in place.
+   */
+  private styleMoveOps(styles: Map<string, Style>): Op[] {
+    const extra = this.diagramMoveOps(styles);
+    const ops: Op[] = [];
+    for (const [id, style] of styles) ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style, prev: this.model.requireNode(id).style }));
+    return [...ops, ...extra];
+  }
+
+  private diagramMoveOps(styles: Map<string, Style>): Op[] {
+    const idx = this.getDiagramTreeIndex();
+    if (!idx) return [];
+    const extra: Op[] = [];
+    const moved = new Set(styles.keys());
+    for (const [id, style] of styles) {
+      const n = this.model.node(id);
+      if (!n || n.parentId !== idx.pageId) continue;
+      const from = n.style.freeformPosition, to = style.freeformPosition;
+      if (!from || !to || (from.x === to.x && from.y === to.y)) continue;
+      if (idx.parent.has(id)) styles.set(id, { ...style, diagramPinned: true });
+      const dx = to.x - from.x, dy = to.y - from.y;
+      for (const fid of this.diagramFollowers(id)) {
+        if (moved.has(fid)) continue;
+        moved.add(fid);
+        const f = this.model.requireNode(fid), at = f.style.freeformPosition;
+        if (!at) continue;
+        extra.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id: fid, style: { ...f.style, freeformPosition: { x: at.x + dx, y: at.y + dy } }, prev: f.style }));
+      }
+    }
+    return extra;
+  }
+
+  /** Diagram: let a hand-moved Tab child follow the tree layout again. */
+  unpinDiagramShapes(ids: string[] = this.state.selection): void {
+    const ops: Op[] = [];
+    for (const id of ids) {
+      const n = this.model.node(id);
+      if (!n?.style.diagramPinned) continue;
+      const { diagramPinned: _p, ...style } = n.style;
+      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style, prev: n.style }));
+    }
+    if (!ops.length) return;
+    // execOps lays the tree out again when a pin changes (same undo step).
+    this.execOps(ops);
+    this.settleLayoutNow();
   }
 
   /** Put the riding shapes back where they were before the drag. */
@@ -4553,17 +4691,17 @@ export class EditorStore {
 
   /** Move each item so its box lands at (x, y) in canvas coordinates; one batch. */
   private placeItems(targets: Map<string, { x: number; y: number }>): void {
-    const ops: Op[] = [];
+    const styles = new Map<string, Style>();
     for (const [id, to] of targets) {
       const n = this.model.node(id), g = this.itemGeometry(id);
       const parent = n?.parentId ? this.model.node(n.parentId) : undefined;
       if (!n || !g || !parent) continue;
       if (Math.round(to.x) === g.x && Math.round(to.y) === g.y) continue;
       const at = freeformOffset(n, parent.childrenIds.indexOf(id));
-      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style: { ...n.style, freeformPosition: { x: Math.round(at.x + to.x - g.x), y: Math.round(at.y + to.y - g.y) } }, prev: n.style }));
+      styles.set(id, { ...n.style, freeformPosition: { x: Math.round(at.x + to.x - g.x), y: Math.round(at.y + to.y - g.y) } });
     }
-    if (!ops.length) return;
-    this.execOps(ops);
+    if (!styles.size) return;
+    this.execOps(this.styleMoveOps(styles));
     this.settleLayoutNow();
   }
 
@@ -4643,16 +4781,16 @@ export class EditorStore {
   nudgeSelection(dx: number, dy: number): void {
     const sel = this.state.selection;
     const roots = sel.length === 1 ? sel : this.freeformGroup(sel)?.roots ?? [];
-    const ops: Op[] = [];
+    const styles = new Map<string, Style>();
     for (const id of roots) {
       const n = this.model.node(id);
       const parent = n?.parentId ? this.model.node(n.parentId) : undefined;
       if (!n || !parent || !freeformOwner(this.sheet, id)) continue;
       const at = freeformOffset(n, parent.childrenIds.indexOf(id));
-      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style: { ...n.style, freeformPosition: { x: at.x + dx, y: at.y + dy } }, prev: n.style }));
+      styles.set(id, { ...n.style, freeformPosition: { x: at.x + dx, y: at.y + dy } });
     }
-    if (!ops.length) return;
-    this.execOps(ops);
+    if (!styles.size) return;
+    this.execOps(this.styleMoveOps(styles));
     this.settleLayoutNow();
   }
 
@@ -4684,7 +4822,7 @@ export class EditorStore {
       style.width = Math.max(16, Math.round(patch.w ?? now.w));
       style.height = Math.max(16, Math.round(patch.h ?? now.h));
     }
-    this.execOps([makeOp<Op & { type: "setStyle" }>("setStyle", { id, style, prev: n.style })]);
+    this.execOps(this.styleMoveOps(new Map([[id, style]])));
     this.settleLayoutNow();
   }
 
@@ -4950,6 +5088,7 @@ export class EditorStore {
     const next = this.groupStyles(dx, dy);
     this.groupDragState = null;
     const ops: Op[] = [];
+    const groupStylesOut = new Map<string, Style>();
     const moved: { id: string; box: Box }[] = [];
     const resolve = imageResolver(this.sheet);
     for (const id of d.roots) {
@@ -4958,7 +5097,7 @@ export class EditorStore {
       node.style = d.orig.get(id)!;
       const style = next.get(id)!;
       if (style.freeformPosition?.x === node.style.freeformPosition?.x && style.freeformPosition?.y === node.style.freeformPosition?.y) continue;
-      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style, prev: node.style }));
+      groupStylesOut.set(id, style);
       const parent = node.parentId ? this.model.node(node.parentId) : undefined;
       const fp = style.freeformPosition;
       if (parent && fp) {
@@ -4966,6 +5105,8 @@ export class EditorStore {
         moved.push({ id, box: { x: parent.position.x + fp.x, y: parent.position.y + fp.y, w: sz.w, h: sz.h } });
       }
     }
+    // Diagram: moved Tab children are pinned, their Tab subtrees ride along.
+    ops.push(...this.styleMoveOps(groupStylesOut));
     ops.push(...this.groupAdoptOps(moved));
     if (ops.length) this.execOps(ops);
     if (this.layoutTimer) {
@@ -5074,10 +5215,15 @@ export class EditorStore {
     this.restoreBoundaryDrag(d);
     const ops: Op[] = [];
     if (dx !== 0 || dy !== 0) {
+      // Diagram: a Tab child moved without its tree parent is pinned there.
+      const idx = this.getDiagramTreeIndex();
+      const movingIds = new Set(d.freeform.map((f) => f.id));
       for (const f of d.freeform) {
+        const up = idx?.parent.get(f.id);
+        const pin = up && !movingIds.has(up) ? { diagramPinned: true } : {};
         ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", {
           id: f.id,
-          style: { ...f.orig, freeformPosition: { x: f.base.x + dx, y: f.base.y + dy } },
+          style: { ...f.orig, freeformPosition: { x: f.base.x + dx, y: f.base.y + dy }, ...pin },
           prev: f.orig,
         }));
       }
@@ -5260,7 +5406,9 @@ export class EditorStore {
     if (!this.model.node(id)) return;
     addRecentColor(color);
     const ops: Op[] = [];
-    for (const sid of this.model.subtreeIds(id)) {
+    // Diagram: the branch is the Tab tree grown from the shape.
+    const branch = [...new Set([id, ...this.diagramFollowers(id)].flatMap((b) => this.model.subtreeIds(b)))];
+    for (const sid of branch) {
       const n = this.model.node(sid);
       // Code topics are view-only (T22): a branch recolour must skip them,
       // so the block keeps the code surface instead of wearing the branch
@@ -6642,8 +6790,19 @@ export class EditorStore {
   setImageResizeDraft(nodeId: string, width: number): void {
     const node = this.model.node(nodeId);
     if (!node) return;
+    // The Inspector slider drives this without a pointerdown: open the
+    // gesture here so its commit lands (it used to return early, no undo).
+    if (!this.imageResizeState || this.imageResizeState.nodeId !== nodeId) this.beginImageResize(nodeId);
+    const original = this.imageResizeState!.original;
     const w = Math.max(48, Math.round(width));
-    node.style = { ...node.style, imageWidth: w };
+    let style: Style = { ...node.style, imageWidth: w };
+    // A diagram shape widens to hold the bigger picture (and narrows back,
+    // never below its pre-drag width) instead of clamping it at the border.
+    if (isFixedShapeBox(node) && original.width) {
+      const need = fixedBoxWidthFor({ ...node, style }, imageResolver(this.sheet));
+      style = { ...style, width: Math.max(original.width, need) };
+    }
+    node.style = style;
     this.scheduleLayout(false);
     this.notify();
   }
@@ -6660,7 +6819,7 @@ export class EditorStore {
       this.execOps([
         makeOp<Op & { type: "setStyle" }>("setStyle", {
           id: r.nodeId,
-          style: { ...node.style, imageWidth: w },
+          style: { ...node.style },
           prev: r.original,
         }),
       ]);
@@ -6736,7 +6895,12 @@ export class EditorStore {
     const parent = this.model.requireNode(node.parentId);
     const index = parent.childrenIds.indexOf(node.id) + 1;
     const source = this.model.subtreeIds(node.id).map((id) => this.model.node(id)!).filter(Boolean);
-    const ops = this.remapOps(source, parent.id, index, node.type);
+    // A canvas item (a diagram shape) is duplicated 24 px down-right of
+    // itself, not at the canvas's (24, 60) corner.
+    const place = freeformOwner(this.sheet, node.id)
+      ? { origin: { x: node.position.x + 24, y: node.position.y + 24 }, rootPos: node.position }
+      : undefined;
+    const ops = this.remapOps(source, parent.id, index, node.type, place);
     if (ops.length) this.execOps(ops);
   }
 
@@ -6762,7 +6926,9 @@ export class EditorStore {
 
   async copySelection(): Promise<void> {
     const ids = this.state.selection;
-    const pruned = this.topmostIds(ids);
+    // Diagram: a shape carries the Tab tree grown from it, as a topic carries
+    // its branch — Cut deletes those followers, so Copy must take them too.
+    const pruned = this.topmostIds([...new Set(ids.flatMap((id) => [id, ...this.diagramFollowers(id)]))]);
     let roots = pruned;
     let nodes = [...new Set(pruned.flatMap((id) => this.model.subtreeIds(id)))].map((id) => this.model.requireNode(id));
     const imageNode = this.state.imageSel ? this.model.node(this.state.imageSel) : undefined;
@@ -6929,6 +7095,7 @@ export class EditorStore {
       if (id === this.sheet.rootNodeId || this.model.node(id)?.style.freeform) continue;
       const hit: { id: string; covered: Set<string>; area: number }[] = [];
       for (const g of this.sheet.boundaries) {
+        if (g.link) continue; // an invisible Link has no box to drop into
         const gb = geo.get(g.id);
         if (!gb || !matches(box, gb.box)) continue;
         hit.push({ id: g.id, covered: gb.covered, area: gb.box.w * gb.box.h });
@@ -7127,7 +7294,9 @@ export class EditorStore {
     };
     const merge = (target: MindNode, src: AiTreeNode): void => {
       const byKey = new Map<string, MindNode>();
-      for (const cid of target.childrenIds) {
+      // studyChildren: on a diagram the children are the Tab tree's shapes,
+      // not childrenIds (always empty there) — every child was re-created.
+      for (const cid of studyChildren(this.sheet, target)) {
         const c = this.model.node(cid);
         if (c) byKey.set(topicKey(runsToPlain(nodeRuns(c.title, c.titleRuns))), c);
       }
@@ -7493,7 +7662,7 @@ export class EditorStore {
     // returns the topic to growing normally.
     const sized = nodes.map((n) => {
       if (n.style.width && n.style.height) return n;
-      const e = measureNode(n, this.measurer);
+      const e = measureNode(n, this.measurer, imageResolver(this.sheet));
       return { ...n, style: { ...n.style, width: e.w, height: e.h } };
     });
     const ops = this.remapOps(sized, anchorId, anchorNode.childrenIds.length, type, { origin, rootPos: srcRoot.position });
@@ -7782,7 +7951,7 @@ export class EditorStore {
    */
   private focusRoot(): void {
     const root = this.model.rootNode;
-    const m = measureNode(root, this.measurer);
+    const m = measureNode(root, this.measurer, imageResolver(this.sheet));
     const fit = fitBounds(this.state.camera, viewSize.w, viewSize.h, this.mapBounds());
     this.state.camera = centerOn(
       this.state.camera,
@@ -7795,7 +7964,7 @@ export class EditorStore {
   centerOnNode(id: string): void {
     const node = this.model.node(id);
     if (!node) return;
-    const m = measureNode(node, this.measurer);
+    const m = measureNode(node, this.measurer, imageResolver(this.sheet));
     this.state.camera = centerOn(this.state.camera, node.position.x + m.w / 2, node.position.y + m.h / 2);
     if (this.centerOffset.dx || this.centerOffset.dy) {
       this.state.camera = panBy(this.state.camera, this.centerOffset.dx, this.centerOffset.dy);
@@ -7821,7 +7990,7 @@ export class EditorStore {
     for (const [id, p] of res.positions) {
       const n = this.model.node(id);
       if (!n) continue;
-       const m = measureNode(n, this.measurer);
+       const m = measureNode(n, this.measurer, imageResolver(this.sheet));
       if (p.x < minX) minX = p.x;
       if (p.y < minY) minY = p.y;
       if (p.x + m.w > maxX) maxX = p.x + m.w;
@@ -7845,7 +8014,7 @@ export class EditorStore {
     const centerX = (id: string): number => {
       const n = this.model.node(id);
       if (!n) return 0;
-      const measured = measureNode(n, this.measurer);
+      const measured = measureNode(n, this.measurer, imageResolver(this.sheet));
       const p = layout.positions.get(id);
       if (p) return p.x + measured.w / 2;
       return n.position.x + measured.w / 2;

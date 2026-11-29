@@ -33,6 +33,10 @@ import type { Camera } from "./viewport";
  *  below it they come from the per-node bitmap cache, rescaled. */
 export const VECTOR_TEXT_MIN_SCALE = 0.5;
 
+/** Rotation knob distance above a free-transform item, screen px: clear of the
+ * top connector arrow (CONNECT_HANDLE_GAP 16 + r 8), which it used to swallow. */
+export const ROTATE_STEM = 40;
+
 /** A draw.io page (A4 portrait at 96 dpi, draw.io's default), in world units. */
 export const DIAGRAM_PAGE = { w: 827, h: 1169 };
 
@@ -2432,7 +2436,10 @@ export class Renderer {
 
       const hs = 9;
       const hy = p.y + p.h / 2 - hs / 2;
-      for (const hx of [p.x - hs / 2, p.x + p.w - hs / 2]) {
+      // A free-transform canvas item has its own 8 handles at these same
+      // midpoints: no second, differently sized pair on top of them.
+      const ownHandles = !!freeformOwner(state.sheet, n.id) && !n.style.chartNote && isFreeTransform(state.sheet, n);
+      for (const hx of ownHandles ? [] : [p.x - hs / 2, p.x + p.w - hs / 2]) {
         ctx.beginPath();
         this.roundRect(ctx, hx, hy, hs, hs, 2);
         ctx.strokeStyle = theme.background;
@@ -2448,7 +2455,7 @@ export class Renderer {
         const cs = 8 / s;
         if (isFreeTransform(state.sheet, n)) {
           const mx = p.x + p.w / 2, my = p.y + p.h / 2;
-          const rotStem = 22 / s;
+          const rotStem = ROTATE_STEM / s;
           ctx.beginPath();
           ctx.moveTo(mx, p.y);
           ctx.lineTo(mx, p.y - rotStem);
@@ -2815,7 +2822,10 @@ export class Renderer {
       // indigo central topic) without adding a fill.
       const hs = 9;
       const hy = p.y + p.h / 2 - hs / 2;
-      for (const hx of [p.x - hs / 2, p.x + p.w - hs / 2]) {
+      // A free-transform canvas item has its own 8 handles at these same
+      // midpoints: no second, differently sized pair on top of them.
+      const ownHandles = !!freeformOwner(state.sheet, n.id) && !n.style.chartNote && isFreeTransform(state.sheet, n);
+      for (const hx of ownHandles ? [] : [p.x - hs / 2, p.x + p.w - hs / 2]) {
         // roundRect only appends: without a fresh path the box's own outline
         // is still in it, and the pill fill below repainted the whole chart.
         ctx.beginPath();
@@ -2834,7 +2844,7 @@ export class Renderer {
         if (isFreeTransform(state.sheet, n)) {
           // Photoshop-style free-transform box: 8 resize handles + top rotation handle.
           const mx = p.x + p.w / 2, my = p.y + p.h / 2;
-          const rotStem = 22 / s;
+          const rotStem = ROTATE_STEM / s;
           ctx.beginPath();
           ctx.moveTo(mx, p.y);
           ctx.lineTo(mx, p.y - rotStem);
@@ -2933,6 +2943,7 @@ export class Renderer {
       if (ir) {
         const hx = ir.x + ir.w - hs / 2;
         const hy = ir.y + ir.h - hs / 2;
+        ctx.beginPath(); // roundRect only appends: the box outline was re-stroked
         this.roundRect(ctx, hx, hy, hs, hs, 2);
         ctx.strokeStyle = theme.background;
         ctx.lineWidth = 3.2;
@@ -3094,6 +3105,9 @@ export class Renderer {
   private castsShadow(n: MindNode, sheet: Sheet, shape: string): boolean {
     if (shape === "none" || shape === "underline") return false;
     if (!n.style.freeform && freeformOwner(sheet, n.id)) return false;
+    // The diagram paper and containers nested in a canvas cast none: their
+    // shadow was a filled slab under the whole page / container interior.
+    if (n.style.freeform && (isDiagramPage(sheet, n.id) || freeformOwner(sheet, n.id))) return false;
     return true;
   }
 
@@ -5324,7 +5338,8 @@ export class Renderer {
       // corner is a hard target at any zoom, and the selected image already
       // draws a ring all the way round — so the ring is what the pointer can
       // grab, which is what it looked like it meant.
-      const band = hs / 2;
+      // At least 6 screen px wide, so the ring stays grabbable zoomed out.
+      const band = Math.max(hs / 2, 6 / state.camera.scale);
       const outside =
         worldX < rect.x - band || worldX > rect.x + rect.w + band ||
         worldY < rect.y - band || worldY > rect.y + rect.h + band;
@@ -5335,6 +5350,12 @@ export class Renderer {
       if (!inInterior) return id;
     }
     return null;
+  }
+
+  /** World rect of the picture the resize ring is on (the selected slot, else the first present one). */
+  selectedImageWorldRect(state: RenderState, id: string): { x: number; y: number; w: number; h: number } | null {
+    const p = this.placedById(state).get(id);
+    return p ? this.selectedImageRect(state, p) : null;
   }
 
   /** World-space rect of the node's image (same formula as drawImage), or null. */

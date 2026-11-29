@@ -33,7 +33,7 @@ export type CanvasGesture =
   | { kind: "resize-item"; nodeId: string; corner: ResizeHandle; startScreenX: number; startScreenY: number }
   /** An item of a canvas rotated around its centre. */
   | { kind: "rotate-item"; nodeId: string; centerScreenX: number; centerScreenY: number; startAngle: number }
-  | { kind: "resize-image"; nodeId: string; startWorldX: number; startWidth: number }
+  | { kind: "resize-image"; nodeId: string; startWorldX: number; startWorldY: number; centerX: number; centerY: number; startWidth: number }
   /** A picture carried to another topic; `dropSlot` is the side it would take. */
   | { kind: "move-image"; nodeId: string; slot: ImageSlot; dropSlot: ImageSlot }
   /** A gallery cell in hand; `to` is the gap it would drop into. */

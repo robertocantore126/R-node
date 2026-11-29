@@ -226,12 +226,14 @@ export function Inspector(): JSX.Element {
                 title="Fixed node width — the text re-wraps and the height follows"
               />
               <span className="muted">{node.style.width ? `${node.style.width}px` : "auto"}</span>
-              <button className="btn small" title="Fit the box to the text again" disabled={!!node.style.freeform} onClick={() => store.setNodeStyle(node.id, { width: undefined })}>
+              <button className="btn small" title="Fit the box to the text again" disabled={!!node.style.freeform} onClick={() => store.setNodeStyle(node.id, { width: undefined, height: undefined })}>
                 Auto
               </button>
             </div>
-            {node.style.image && (() => {
-              const att = store.sheet.attachments.find((a) => a.id === node.style.image);
+            {(node.style.image ?? node.style.imageBottom ?? node.style.imageLeft ?? node.style.imageRight) && (() => {
+              // imageWidth is shared by every slot: any present picture drives it.
+              const imgId = node.style.image ?? node.style.imageBottom ?? node.style.imageLeft ?? node.style.imageRight;
+              const att = store.sheet.attachments.find((a) => a.id === imgId);
               if (!att) return null;
               const natural = Math.min(att.w, MAX_IMAGE_W);
               const value = node.style.imageWidth ?? natural;

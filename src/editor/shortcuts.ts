@@ -94,7 +94,9 @@ export function handleShortcut(store: EditorStore, e: KeyboardEvent, vw: number,
 
   const parts: string[] = [];
   if (mod) parts.push("Mod");
-  if (e.shiftKey && !["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) parts.push("Shift");
+  // Shift+Tab keeps its Shift: it is "promote" in the table (it used to
+  // collapse into plain Tab and create a child instead).
+  if (e.shiftKey && !["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) parts.push("Shift");
   if (e.altKey) parts.push("Alt");
   // Letters are matched lower-case: with Shift (or Caps Lock) held, e.key is
   // "Z", and the table spells "Mod+Shift+z" — so Ctrl+Shift+Z/C/F never fired.

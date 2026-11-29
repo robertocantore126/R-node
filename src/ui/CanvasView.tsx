@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CS
 import { useStore } from "../editor/context";
 import { viewSize } from "../editor/view";
 import { setExportPngHandler, setExportSvgHandler, setExportPdfHandler, setExportHtmlHandler, setExportNodeImageHandler } from "../editor/exportBridge";
-import { Renderer, type RenderState } from "../render/renderer";
+import { Renderer, ROTATE_STEM, type RenderState } from "../render/renderer";
 import { getVisualFlags, subscribeVisualFlags } from "../render/visualFlags";
 import { THEMES, vignetteFor } from "../render/theme";
 import { sheetToSvg } from "../export/svg";
@@ -875,7 +875,7 @@ export function CanvasView(): JSX.Element {
         ly = cy + dx * sin + dy * cos;
       }
       if (item && n && isFreeTransform(store.sheet, n)) {
-        const rotY = r.y - 22 / s.camera.scale;
+        const rotY = r.y - ROTATE_STEM / s.camera.scale;
         if (Math.hypot(lx - (r.x + r.w / 2), ly - rotY) < reach) return { id, item: true, corner: "n", rotate: true };
         const mx = r.x + r.w / 2, my = r.y + r.h / 2;
         const handles: [ResizeHandle, number, number][] = [
@@ -1014,7 +1014,11 @@ export function CanvasView(): JSX.Element {
     const renderer = rendererRef.current!;
     const rs = currentRenderState();
 
-    const corner = s.relFrom ? null : canvasCornerAt(world.x, world.y);
+    // A SELECTED picture's ring wins over the shape's corner handles: with no
+    // text below it, the image's corner sits right on the shape's corner and
+    // the shape used to steal the grab.
+    const imgFirst = !s.relFrom && s.imageSel ? renderer.hitTestImageResize(rs, world.x, world.y) : null;
+    const corner = s.relFrom || imgFirst ? null : canvasCornerAt(world.x, world.y);
     if (corner?.item && corner.rotate) {
       const r = renderer.nodeWorldRect(rs, corner.id)!;
       const cx = (r.x + r.w / 2 - s.camera.x) * s.camera.scale + sizeRef.current.w / 2;
@@ -1110,11 +1114,16 @@ export function CanvasView(): JSX.Element {
       const slotIds = [n.style[slotKey(s.imageSlot ?? "top")], n.style.image, n.style.imageBottom, n.style.imageLeft, n.style.imageRight];
       const grabbedId = slotIds.find((x): x is string => !!x);
       const att = grabbedId ? store.sheet.attachments.find((a) => a.id === grabbedId) : undefined;
-      // imageWidth may be unset — resolve the natural width like the renderer.
-      const startWidth = n.style.imageWidth ?? (att ? Math.min(att.w, MAX_IMAGE_W) : 0);
-      gesture.to({ kind: "resize-image", nodeId: imgResizeHit, startWorldX: world.x, startWidth }, "pointerdown");
+      // Start from the DISPLAYED width: a stored imageWidth larger than what
+      // a fixed shape shows made inward drags do nothing for hundreds of px.
+      const rect = renderer.selectedImageWorldRect(rs, imgResizeHit);
+      const startWidth = rect?.w ?? n.style.imageWidth ?? (att ? Math.min(att.w, MAX_IMAGE_W) : 0);
+      const cx = rect ? rect.x + rect.w / 2 : world.x;
+      const cy = rect ? rect.y + rect.h / 2 : world.y;
+      gesture.to({ kind: "resize-image", nodeId: imgResizeHit, startWorldX: world.x, startWorldY: world.y, centerX: cx, centerY: cy, startWidth }, "pointerdown");
       store.beginImageResize(imgResizeHit);
-      store.select(imgResizeHit, { additive: false });
+      // Keep the picture selected (its ring) while it is being resized.
+      if (!(s.selection.length === 1 && s.selection[0] === imgResizeHit)) store.select(imgResizeHit, { additive: false });
       setResizeHover(false);
       trace.applied("pointerdown:image-resize", { id: imgResizeHit, wasEditing });
       return;
@@ -1414,8 +1423,13 @@ export function CanvasView(): JSX.Element {
     if (gs.kind === "resize-image") {
       const s = store.getSnapshot();
       const world = screenToWorld(s.camera, sizeRef.current.w, sizeRef.current.h, x, y);
-      const dx = world.x - gs.startWorldX;
-      store.setImageResizeDraft(gs.nodeId, gs.startWidth + dx);
+      // Scale by the pointer's distance from the picture's centre, so every
+      // edge and corner of the ring grows outward and shrinks inward, in x
+      // AND y (it used to read dx only: left edges ran backwards).
+      const d0 = Math.hypot(gs.startWorldX - gs.centerX, gs.startWorldY - gs.centerY);
+      const d1 = Math.hypot(world.x - gs.centerX, world.y - gs.centerY);
+      const next = d0 > 4 ? gs.startWidth * (d1 / d0) : gs.startWidth + (world.x - gs.startWorldX);
+      store.setImageResizeDraft(gs.nodeId, next);
       drag.moved = true;
       return;
     }
