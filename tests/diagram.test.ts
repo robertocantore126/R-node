@@ -309,7 +309,7 @@ describe("moving diagram trees (review regressions)", () => {
     const c = store.diagramTab(first)!;
     const g = store.diagramTab(b)!;
     const p = store.sheet.nodes[page];
-    const box = store.createFreeformContainer(page, p.position.x + 900, p.position.y + 900)!;
+    const box = store.createFreeformContainer(page, p.position.x + 650, p.position.y + 950)!;
     const bx = store.sheet.nodes[box].position;
     store.moveIntoFreeform(b, box, bx.x + 20, bx.y + 40);
     expect(store.sheet.nodes[b].parentId).toBe(box);
@@ -330,5 +330,33 @@ describe("moving diagram trees (review regressions)", () => {
     const bn = store.sheet.nodes[box];
     for (let i = 0; i < 6; i++) store.createFreeformItem(box, bn.position.x + 40, bn.position.y + 60 + i * 120, "item " + i);
     expect(overlaps(store, page)).toEqual([]);
+  });
+});
+
+describe("nothing is created off the diagram paper", () => {
+  it("shapes, text, containers and floating topics off the paper are refused; on it they are made", () => {
+    const { store, page } = newDiagram();
+    const paper = store.diagramPaperRect()!;
+    const n0 = Object.keys(store.sheet.nodes).length;
+    store.createFloatingAt(paper.x + paper.w + 200, paper.y + 50);
+    expect(store.createDiagramShape("rect", paper.x + 100, paper.y + paper.h + 300)).toBeNull();
+    expect(store.createFreeformItem(page, paper.x - 300, paper.y + 50, "x")).toBeNull();
+    expect(store.createFreeformContainer(page, paper.x + paper.w + 400, paper.y + 50)).toBeNull();
+    expect(Object.keys(store.sheet.nodes).length).toBe(n0);
+    expect(store.createDiagramShape("rect", paper.x + 200, paper.y + 200)).not.toBeNull();
+  });
+
+  it("the paper that grew is valid space; a view-centre add off the paper lands on it", () => {
+    const { store, page, first } = newDiagram();
+    const paper = store.diagramPaperRect()!;
+    const below = { x: paper.x + 300, y: paper.y + paper.h + 200 };
+    expect(store.createDiagramShape("rect", below.x, below.y)).toBeNull();
+    store.moveIntoFreeform(first, page, paper.x + 200, paper.y + paper.h + 50);
+    expect(store.diagramPaperRect()!.h).toBe(paper.h * 2);
+    expect(store.createDiagramShape("rect", below.x, below.y)).not.toBeNull();
+    store.state.camera = { ...store.state.camera, x: paper.x + 5000, y: paper.y - 5000 };
+    const id = store.createFreeformItem(page, undefined, undefined, "centre")!;
+    const at = store.sheet.nodes[id].position, r = store.diagramPaperRect()!;
+    expect(at.x >= r.x && at.x <= r.x + r.w && at.y >= r.y && at.y <= r.y + r.h).toBe(true);
   });
 });

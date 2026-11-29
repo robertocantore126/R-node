@@ -43,7 +43,9 @@ export function DiagramPalette({
         // A click: middle of the view, nudged so repeated clicks fan out.
         const c = viewCenter();
         const k = clicks.current++ % 6;
-        store.createDiagramShape(d.shape, c.x + k * 24, c.y + k * 24);
+        // Scrolled off the paper: the shape still lands on it, at its nearest part.
+        const at = store.clampToDiagramPaper(c.x + k * 24, c.y + k * 24);
+        store.createDiagramShape(d.shape, at.x, at.y);
         return;
       }
       const w = toWorld(e.clientX, e.clientY);

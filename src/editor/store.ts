@@ -2926,9 +2926,39 @@ export class EditorStore {
    * Diagram: a new shape from the shape bar, centred on the world point, on
    * the page. Selected, not in edit (draw.io drops a blank shape).
    */
+  /**
+   * Diagram: the paper as it is NOW (the page canvas, always whole pages), in
+   * world units. It grows when a shape is dragged past its edge; nothing is
+   * ever CREATED outside it. Null outside diagram mode.
+   */
+  diagramPaperRect(): { x: number; y: number; w: number; h: number } | null {
+    const page = this.diagramPageId();
+    const n = page ? this.model.node(page) : undefined;
+    if (!n) return null;
+    return { x: n.position.x, y: n.position.y, w: n.style.width ?? DIAGRAM_PAGE_SIZE.w, h: n.style.height ?? DIAGRAM_PAGE_SIZE.h };
+  }
+
+  /** True (and a toast) when a world point is off the paper of a diagram. */
+  offDiagramPaper(x: number, y: number, why = "create"): boolean {
+    const r = this.diagramPaperRect();
+    if (!r || (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)) return false;
+    this.toast("Outside the paper — new shapes go on the page");
+    trace.ignored(`diagram:${why}`, "point outside the paper", { x: Math.round(x), y: Math.round(y) });
+    return true;
+  }
+
+  /** A world point moved onto the paper (a click-to-add at a view centre that is off it). */
+  clampToDiagramPaper(x: number, y: number, margin = 60): { x: number; y: number } {
+    const r = this.diagramPaperRect();
+    if (!r) return { x, y };
+    const m = Math.min(margin, r.w / 2, r.h / 2);
+    return { x: Math.min(Math.max(x, r.x + m), r.x + r.w - m), y: Math.min(Math.max(y, r.y + m), r.y + r.h - m) };
+  }
+
   createDiagramShape(shape: FreeformShape, x: number, y: number): string | null {
     const page = this.diagramPageId();
     if (!page) return null;
+    if (this.offDiagramPaper(x, y, "palette")) return null;
     const id = this.createFreeformItem(page, x, y, "", undefined, shape);
     if (id) this.select(id);
     return id;
@@ -3561,6 +3591,7 @@ export class EditorStore {
   createFreeformContainer(parentId: string, x: number, y: number): string | null {
     const parent = this.model.node(parentId);
     if (!parent?.style.freeform) return null;
+    if (isDiagramPage(this.sheet, parentId) && this.offDiagramPaper(x, y, "container")) return null;
     const id = uid("n"), w = 260, h = 170;
     const px = Math.max(FREEFORM_PADDING, Math.round(x - w / 2 - parent.position.x));
     const py = Math.max(FREEFORM_HEADER + FREEFORM_PADDING, Math.round(y - h / 2 - parent.position.y));
@@ -3592,8 +3623,10 @@ export class EditorStore {
     // middle (16 + 24 px per existing item put it far off-screen).
     const onPage = isDiagramPage(this.sheet, parentId);
     if (onPage && x === undefined && y === undefined) {
-      x = this.state.camera.x; y = this.state.camera.y;
+      ({ x, y } = this.clampToDiagramPaper(this.state.camera.x, this.state.camera.y));
       if (!shape) { x -= 60; y -= 14; }
+    } else if (onPage && x !== undefined && y !== undefined && this.offDiagramPaper(x, y)) {
+      return null;
     }
     const size = shape ? FREEFORM_SHAPE_SIZES[shape] : null;
     const cx = x === undefined || !size ? x : x - size.w / 2;
@@ -3776,6 +3809,7 @@ export class EditorStore {
     const res = await this.importToCard(file);
     if (!res.ok) { this.toast(res.reason); return; }
     if (this.sheet !== sheet || !sheet.nodes[parentId]?.style.freeform) return;
+    if (isDiagramPage(sheet, parentId) && this.offDiagramPaper(x, y, "image")) return;
     if (!sheet.attachments.some((a) => a.id === res.card.id)) sheet.attachments.push({ ...res.card });
     this.createFreeformItem(parentId, x, y, "", res.card.id);
   }
@@ -4006,6 +4040,12 @@ export class EditorStore {
   }
 
   createFloatingAt(x: number, y: number): void {
+    // A diagram has no floating mind-map topics: everything lives on the
+    // paper (a double-click off it used to drop a "New Idea" in the void).
+    if (this.diagramPageId()) {
+      trace.ignored("dblclick:floating", "diagram: off the paper");
+      return;
+    }
     const id = uid("n");
     this.execOps([
       makeOp<Op & { type: "createNode" }>("createNode", {
@@ -6229,6 +6269,7 @@ export class EditorStore {
       return { ok: false, reason };
     };
     if (this.sheet !== sheet) return fail("The document changed before the picture arrived");
+    if (target.kind === "canvas" && this.diagramPageId()) return fail("Outside the paper — drop the picture on the page");
     if (target.kind === "canvas") {
       const card = file ? await this.importToCard(file) : null;
       if (card && !card.ok) return fail(card.reason);
