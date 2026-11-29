@@ -29,6 +29,18 @@ export function defaultGridPattern(theme: RenderTheme): GridPattern {
 }
 
 /**
+ * draw.io's paper: white on a light theme's own background, else the
+ * background itself. The diagram pages and freeform topics both use it.
+ */
+export function paperColor(theme: RenderTheme, background?: string): string {
+  const base = background ?? theme.background;
+  const m = /^#([0-9a-f]{6})$/i.exec(base.trim());
+  const n = m ? parseInt(m[1], 16) : 0xf3f4f6;
+  const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+  return lum >= 0.4 && !background ? "#ffffff" : base;
+}
+
+/**
  * Ink for background marks, derived from the background itself: black on a
  * light or mid canvas, white on a dark one, at a low alpha. A fixed theme grid
  * colour is wrong as soon as the user picks their own background (a light grey

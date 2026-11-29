@@ -437,7 +437,8 @@ describe("freeform topic fill", () => {
     store.undo(); expect(r.nodeColors(state,id)!.fill).toBe("transparent");expect(n.style.shape).toBe("none");
     store.redo();expect(n.style.fill).toBe("#22cc88");expect(n.style.shape).toBe("rounded");
     store.select(id);store.resetSelectionColor();
-    expect(r.nodeColors(state,id)!.fill).toBe("transparent");
+    // It keeps its box: inside a canvas a boxed item is a white diagram shape.
+    expect(r.nodeColors(state,id)!.fill).toBe(THEMES.light.deepFill);
   });
   it("also reveals Fill from the context menu without changing text-only topics outside a canvas", () => {
     const store=new EditorStore(memoryAdapter);

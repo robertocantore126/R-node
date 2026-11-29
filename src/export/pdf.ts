@@ -3,7 +3,7 @@ import { endpointFreeformOwner, FREEFORM_HEADER, isBarePicture, isDiagramPage } 
 import { diagramShapePath, isDiagramShape, pdfPathOps } from "../core/diagramShapes";
 import { inkPolyline, inkStrokes } from "../core/ink";
 import { borderDash, DEFAULT_GROUP_BORDER_WIDTH, GROUP_FILL_ALPHA, groupDash, groupLabel, type Group, type ResolvedBorder } from "../core/types";
-import { THEMES, readableOn, type RenderTheme } from "../render/theme";
+import { THEMES, paperColor, readableOn, type RenderTheme } from "../render/theme";
 import { groupBoxes, groupRadius, wavePoints, type Box } from "../layout/groups";
 import { GROUP_LABEL_FONT, GROUP_LABEL_H, GROUP_LABEL_INSET } from "../layout/measure";
 import { connectorRibbon } from "../layout/connectorRibbon";
@@ -738,8 +738,9 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
     // A diagram's page is the paper, not a canvas box: no frame, no "Freeform",
     // no "Double-click to add..." hint.
     if (isDiagramPage(sheet, p.node.id)) return;
-    const fill=p.node.style.fill??theme.freeformFill??theme.background;
     const box=p.node.style.container;
+    // As on screen: a freeform topic is white paper, a container keeps its tint.
+    const fill=p.node.style.fill??(box ? theme.freeformFill??theme.background : paperColor(theme));
     if (box) {
       // A diagram container, as on screen: header band, no grid, centred title.
       const path=roundedPath(p.x,p.y,p.w,p.h,p.node.style.shape==="rect"?0:8,fr), stroke=p.node.style.stroke??theme.nodeBorder;

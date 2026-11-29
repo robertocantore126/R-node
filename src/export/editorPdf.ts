@@ -22,7 +22,7 @@ export async function editorMapToPdf(state: RenderState, options: EditorPdfOptio
       colorOf:id=>renderer.nodeColors(snapshot,id),
       linkColorOf:id=>renderer.branchColorOf(snapshot,id),
       borderOf:id=>renderer.nodeBorder(snapshot,id),
-      relColorOf:id=>snapshot.sheet.relationships.find(rel=>rel.id===id)?.color??theme.selection,
+      relColorOf:id=>renderer.relationshipColorOf(snapshot,id),
       imageBytes:async id=>{
         const image=await pdfImageSource(assetStore,id,{lossless:true,original:true,maxLongSide:options.layout==="phone" ? 1280 : Infinity});
         if(!image) throw new Error(`Cannot print image ${id}`);

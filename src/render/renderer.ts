@@ -23,7 +23,7 @@ import { resolvePaint } from "../core/shapeArt";
 import { asCodeLang, tokenize, type CodeLang } from "../core/codeHighlight";
 import { GROUP_LABEL_FONT, GROUP_LABEL_H, GROUP_LABEL_INSET, CODE_FONT_STACK, CODE_TITLEBAR_H, captionLines, createCanvasTextMeasurer, FONT_STACK, GALLERY_CAPTION_LINE_H, GALLERY_CAPTION_SIZE, GALLERY_GAP, CHART_NOTE_MARK, CHART_SLOT_ALPHA, chartGrowHandles, chartGrowPitch, CHART_COLS, imageResolver, LINE_HEIGHT_FACTOR, MAX_IMAGE_W, measureNode, positionedImageSlots, TEXT_INSET, wrapRunLines, type TextMeasurer } from "../layout/measure";
 import { fetchAssetBlobs, getAssetStore, type AssetLevel, type AssetStore } from "../persist/assets";
-import { THEMES, darken, defaultGridPattern, gridInk, lighten, readableOn, type GridPattern, type RenderTheme, type ThemeName } from "./theme";
+import { THEMES, darken, defaultGridPattern, gridInk, lighten, paperColor, readableOn, type GridPattern, type RenderTheme, type ThemeName } from "./theme";
 import { connectorRibbon, taperWidthsForDepth } from "../layout/connectorRibbon";
 import { getVisualFlags, LOD_BARE, type VisualFlags } from "./visualFlags";
 import { trace } from "../dev/trace";
@@ -375,6 +375,8 @@ export class Renderer {
   private readonly opaqueCanvas: boolean;
   /** The sheet being painted is in diagram mode (set per paint pass). */
   private curDiagram = false;
+  /** The sheet being painted (set per paint pass), for per-item diagram looks. */
+  private curSheet: Sheet | null = null;
   /** E2: Offscreen scene cache for pan/zoom. */
   private sceneCacheCanvas: HTMLCanvasElement | null = null;
   private sceneCacheBuf: HTMLCanvasElement | null = null;
@@ -1146,6 +1148,7 @@ export class Renderer {
     this.curScale = s;
     this.curFlags = flags;
     this.curDiagram = state.sheet.structure.structureType === "diagram";
+    this.curSheet = state.sheet;
     this.curCamX = state.camera.x;
     this.curCamY = state.camera.y;
     this.curViewW = state.viewW;
@@ -1706,7 +1709,7 @@ export class Renderer {
     const n = m ? parseInt(m[1], 16) : 0xf3f4f6;
     const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
     const light = lum >= 0.4;
-    const paper = light && !state.background ? "#ffffff" : base;
+    const paper = paperColor(theme, state.background);
     const desk = light ? darken(paper === "#ffffff" ? "#f1f2f5" : base, 0.06) : darken(base, 0.35);
 
     ctx.save();
@@ -2009,11 +2012,11 @@ export class Renderer {
     if (n.style.fill) return n.style.fill;
     // Diagram: draw.io shapes are white boxes on the paper; plain text stays
     // transparent, and so do containers.
-    if (sheet.structure.structureType === "diagram") {
+    // Items inside a mind map's freeform topic wear the same diagram look.
+    if (sheet.structure.structureType === "diagram" || this.inDiagramLook(sheet, n)) {
       if (n.style.freeform) return "transparent";
       return n.style.shape && n.style.shape !== "none" ? theme.deepFill : "transparent";
     }
-    if (!n.style.freeform && freeformOwner(sheet, n.id)) return "transparent";
     const depth = this.depthOf(n, sheet);
     if (depth === 0) return theme.rootFill;
     if (depth === 1) {
@@ -2034,6 +2037,17 @@ export class Renderer {
       return theme.branchSoft[this.branchIndex(n, sheet)];
     }
     return theme.deepFill;
+  }
+
+  /** An item drawn inside a freeform canvas: it looks like a diagram shape. */
+  private inDiagramLook(sheet: Sheet, n: MindNode): boolean {
+    return !n.style.freeform && !!freeformOwner(sheet, n.id);
+  }
+
+  /** An arrow's colour when it has none: dark for diagram edges, accent on the map. */
+  private relDefaultColor(theme: RenderTheme, sheet: Sheet, rel: Relationship): string {
+    if (rel.tree || sheet.structure.structureType === "diagram") return theme.text;
+    return endpointFreeformOwner(sheet, rel.fromId) && endpointFreeformOwner(sheet, rel.toId) ? theme.text : theme.selection;
   }
 
   /** A topic's text colour when it has none of its own. */
@@ -2096,8 +2110,9 @@ export class Renderer {
   private resolveBorder(theme: RenderTheme, n: MindNode, sheet: Sheet): ResolvedBorder | null {
     const { stroke, borderWidth, borderStyle } = n.style;
     if (borderStyle === "none" || stroke === "transparent") return null;
-    // Diagram mode: draw.io's dark outline, not the branch colour.
-    if (sheet.structure.structureType === "diagram" && (stroke === undefined || stroke === BRANCH_STROKE)
+    // Diagram mode (and items inside a freeform topic): draw.io's dark
+    // outline, not the branch colour.
+    if ((sheet.structure.structureType === "diagram" || this.inDiagramLook(sheet, n)) && (stroke === undefined || stroke === BRANCH_STROKE)
       && !!n.style.shape && n.style.shape !== "none" && !n.style.freeform && !isBarePicture(n)) {
       const width = Math.max(borderStyle === "double" ? 3 : 0.5, borderWidth ?? 1.5);
       return { color: theme.text, width, ...borderDash(borderStyle, width), double: borderStyle === "double" };
@@ -2140,8 +2155,9 @@ export class Renderer {
    * first time a theme changes.
    */
   relationshipColorOf(state: RenderState, relId: string): string {
+    const theme = THEMES[state.themeName];
     const rel = state.sheet.relationships.find((r) => r.id === relId);
-    return rel?.color ?? THEMES[state.themeName].selection;
+    return rel ? rel.color ?? this.relDefaultColor(theme, state.sheet, rel) : theme.selection;
   }
 
   private branchIndex(n: MindNode, sheet: Sheet): number {
@@ -2263,10 +2279,11 @@ export class Renderer {
     if (state && isDiagramPage(state.sheet, p.node.id)) return;
     const ctx = this.ctx;
     ctx.save();
-    ctx.fillStyle = p.node.style.fill ?? theme.freeformFill ?? theme.background;
+    const box = p.node.style.container;
+    // A freeform topic is draw.io paper (white); a diagram container keeps its tint.
+    ctx.fillStyle = p.node.style.fill ?? (box ? theme.freeformFill ?? theme.background : paperColor(theme, state?.background));
     ctx.strokeStyle = p.node.style.stroke ?? theme.nodeBorder;
     ctx.lineWidth = p.node.style.borderWidth ?? 1;
-    const box = p.node.style.container;
     if (box) {
       // A diagram container: its own corners, a header band, no grid or hint.
       const radius = p.node.style.shape === "rect" ? 0 : 8;
@@ -2294,7 +2311,19 @@ export class Renderer {
     }
     ctx.beginPath();
     ctx.roundRect(p.x, p.y, p.w, p.h, 12);
-    ctx.fill(); ctx.stroke();
+    ctx.fill();
+    // The diagram paper's grid, under the items (lines when the map has none).
+    if (state) {
+      const fill = ctx.fillStyle as string;
+      const pattern = (state.grid ?? defaultGridPattern(theme)) === "none" ? "lines" : state.grid;
+      ctx.save();
+      ctx.clip();
+      this.drawGrid({ ...theme, background: fill }, { ...state, background: fill, grid: pattern });
+      ctx.restore();
+      ctx.beginPath();
+      ctx.roundRect(p.x, p.y, p.w, p.h, 12);
+    }
+    ctx.stroke();
     ctx.fillStyle = theme.text;
     ctx.font = `600 13px ${FONT_STACK}`;
     ctx.textAlign = "left"; ctx.textBaseline = "middle";
@@ -2611,7 +2640,7 @@ export class Renderer {
     if (n.style.freeform) {
       // The diagram page has no frame, ring or handles: it is the paper.
       if (isDiagramPage(state.sheet, n.id)) return;
-      if (paintBackground) this.drawFreeform(theme, p);
+      if (paintBackground) this.drawFreeform(theme, p, state);
       if (drawOverlays && (selected || state.hoverId === n.id)) {
         ctx.save(); ctx.strokeStyle = theme.selection;
         this.strokeRing(ctx, p, selected ? RING_W_SELECTED : RING_W_HOVER);
@@ -3260,7 +3289,7 @@ export class Renderer {
       a,
       b,
       rel,
-      rel.color ?? (rel.tree || state.sheet.structure.structureType === "diagram" ? theme.text : theme.selection),
+      rel.color ?? this.relDefaultColor(theme, state.sheet, rel),
       state.relSel === rel.id,
       {},
       route,
@@ -3500,7 +3529,8 @@ export class Renderer {
     // must not grow a hint on top of it.
     if (n.title.trim() === "") {
       // A draw.io shape is allowed to be empty: no hint inside it.
-      if (!this.hasPictures(n) && !(this.curDiagram && n.style.shape && n.style.shape !== "none")) this.drawPlaceholder(p, color);
+      const diagramLook = this.curDiagram || (!!this.curSheet && this.inDiagramLook(this.curSheet, n));
+      if (!this.hasPictures(n) && !(diagramLook && n.style.shape && n.style.shape !== "none")) this.drawPlaceholder(p, color);
       return;
     }
     const pad = n.style.padding ?? 10;
@@ -5719,6 +5749,8 @@ export class Renderer {
     const state: RenderState = { ...shown, showLinks: false, selection: new Set(), groupSel: null };
     const all = this.placedNodes({ ...state, showHidden: true });
     const byId = new Map(all.map((p) => [p.node.id, p]));
+    this.curDiagram = state.sheet.structure.structureType === "diagram";
+    this.curSheet = state.sheet;
     for (const p of all) if (p.node.style.freeform) this.drawFreeform(theme, p);
     this.drawGroupFills({ ...state, showHidden: true, camera: { ...state.camera, scale: 1 } }, byId);
     // Diagram arrows (both ends in a canvas) go over the boxes, as on screen.
@@ -5728,7 +5760,7 @@ export class Renderer {
         if (inCanvas(rel) !== over) continue;
         const a = byId.get(rel.fromId);
         const b = byId.get(rel.toId);
-        if (a && b) this.drawRelationship(theme, a, b, rel, rel.color ?? (rel.tree || state.sheet.structure.structureType === "diagram" ? theme.text : theme.selection), false, this.relEnv(state, rel));
+        if (a && b) this.drawRelationship(theme, a, b, rel, rel.color ?? this.relDefaultColor(theme, state.sheet, rel), false, this.relEnv(state, rel));
       }
     };
     paintRels(false);
