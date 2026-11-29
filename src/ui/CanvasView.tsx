@@ -88,6 +88,21 @@ function schedulePaint(fn: () => void): void {
   }, 100);
 }
 
+/** Paint right away, dropping a paint already queued (it would only repeat
+ *  this one). For callbacks that run before the browser paints the frame. */
+function paintNow(fn: () => void): void {
+  if (paintRaf !== null) {
+    cancelAnimationFrame(paintRaf);
+    paintRaf = null;
+  }
+  if (paintFallback !== null) {
+    clearTimeout(paintFallback);
+    paintFallback = null;
+  }
+  paintPending = null;
+  fn();
+}
+
 /** Where the current press started and how far it has travelled. What the
  *  press is DOING is the gesture machine (canvasGesture.ts). */
 interface PressTrack {
@@ -476,7 +491,11 @@ export function CanvasView(): JSX.Element {
       viewSize.w = nw;
       viewSize.h = nh;
       renderer.resize(canvas, nw, nh);
-      schedule();
+      // Paint NOW, not on the next frame. A resize clears the canvas, and a
+      // ResizeObserver callback runs after layout but before the browser
+      // paints, so a paint queued for the next frame left one blank (black)
+      // frame on screen at every resize.
+      paintNow(paint);
     });
     ro.observe(canvas.parentElement!);
     renderer.resize(canvas, sizeRef.current.w, sizeRef.current.h);

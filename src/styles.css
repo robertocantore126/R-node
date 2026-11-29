@@ -1292,10 +1292,20 @@ input[type="range"] {
 
 /* ---------- Status bar ---------- */
 
+/* One line, always the same height. The bar sits under the map, so any
+   change in its height resizes the map canvas, and a resized canvas is blank
+   until the next paint: when the save label made the bar wrap onto a second
+   line, Ctrl+S flashed the map black at every step of the save. Content that
+   does not fit is clipped, never wrapped. */
 .statusbar {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
+  height: 24px;
+  box-sizing: border-box;
+  white-space: nowrap;
+  overflow: hidden;
   padding: 4px 12px;
   background: var(--chrome, var(--surface));
   border-top: none;
@@ -1322,11 +1332,20 @@ input[type="range"] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   color: var(--text);
 }
 
 .statusbar-op-label {
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.statusbar-op-track,
+.statusbar-op .btn {
+  flex-shrink: 0;
 }
 
 .statusbar-op-track {
