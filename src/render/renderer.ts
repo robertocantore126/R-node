@@ -1502,7 +1502,7 @@ export class Renderer {
         this.drawNode(theme, p, state, false, flags, byId, !skipOverlays);
       }
     }
-    for (const [a, b, rel] of overRels) this.drawRelationshipShadowed(theme, a, b, rel, state, shadowsOn);
+    for (const [a, b, rel] of this.drawTreeArrowBatches(theme, overRels, state, shadowsOn)) this.drawRelationshipShadowed(theme, a, b, rel, state, shadowsOn);
     // Handwriting goes over the items on its canvas, to annotate them.
     for (const p of visiblePlaced) if (p.node.style.freeform) this.drawInk(theme, p, state);
 
@@ -3187,6 +3187,62 @@ export class Renderer {
 
   /** A relationship arrow, with a real blurred shadow when V3 is on. Arrows
    *  are few, so shadowBlur is affordable here; it is skipped while moving. */
+  /**
+   * Diagram Tab arrows from one parent share their trunk: stroked one by one,
+   * the shared stretch was painted N times and its anti-aliased edges built
+   * up into a visibly thicker line. Solid, unlabelled, unselected Tab arrows
+   * of one parent (same colour and width) are stroked as ONE path — a single
+   * stroke covers overlapping segments once — so the trunk is exactly as wide
+   * as one arrow. Returns the arrows left for the normal one-by-one pass.
+   */
+  private drawTreeArrowBatches(theme: RenderTheme, list: [Box, Box, Relationship][], state: RenderState, shadow: boolean): [Box, Box, Relationship][] {
+    const rest: [Box, Box, Relationship][] = [];
+    const groups = new Map<string, [Box, Box, Relationship][]>();
+    for (const item of list) {
+      const rel = item[2];
+      const color = rel.color ?? theme.text;
+      if (!rel.tree || rel.label || state.relSel === rel.id || (rel.lineStyle ?? "dashed") !== "solid") { rest.push(item); continue; }
+      const key = `${rel.fromId}|${color}|${relWidth(rel)}`;
+      const g = groups.get(key);
+      if (g) g.push(item); else groups.set(key, [item]);
+    }
+    const ctx = this.ctx;
+    for (const g of groups.values()) {
+      if (g.length === 1) { rest.push(g[0]); continue; }
+      const rel0 = g[0][2];
+      const color = rel0.color ?? theme.text;
+      const width = relWidth(rel0);
+      const routes = g.map(([a, b, rel]) => this.cachedRelRoute(state, rel, a, b));
+      if (shadow) {
+        const k = state.camera.scale * this.dpr;
+        ctx.shadowColor = theme.shadow;
+        ctx.shadowBlur = Math.min(24, 8 * k);
+        ctx.shadowOffsetY = CONNECTOR_SHADOW_DY * k;
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineJoin = "round";
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      for (const route of routes) this.traceRoute(route, false);
+      ctx.stroke();
+      if (shadow) {
+        ctx.shadowColor = "transparent";
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+      }
+      const lodFar = this.curFlags.lod && this.curScale < LOD_BARE;
+      if (lodFar && headLen(width) * this.curScale < ARROW_HEAD_SKIP_PX) continue;
+      const len = headLen(width) / this.curScale;
+      g.forEach(([, , rel], i) => {
+        const heads = relHeads(rel);
+        this.drawHead(headShape(heads.end, routes[i].end.from, routes[i].end.tip, len), color, width);
+        this.drawHead(headShape(heads.start, routes[i].start.from, routes[i].start.tip, len), color, width);
+      });
+    }
+    return rest;
+  }
+
   private drawRelationshipShadowed(theme: RenderTheme, a: Box, b: Box, rel: Relationship, state: RenderState, shadow: boolean): void {
     const ctx = this.ctx;
     const prof = this.activeProfile;
@@ -4604,9 +4660,9 @@ export class Renderer {
   }
 
   /** Begin a path along a relationship route (the caller strokes it). */
-  private traceRoute(route: RelRoute): void {
+  private traceRoute(route: RelRoute, fresh = true): void {
     const ctx = this.ctx;
-    ctx.beginPath();
+    if (fresh) ctx.beginPath();
     if (route.path.kind === "curve") {
       const b = route.path.b;
       ctx.moveTo(b.p0.x, b.p0.y);
