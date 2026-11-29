@@ -1118,9 +1118,17 @@ export function CanvasView(): JSX.Element {
       // a fixed shape shows made inward drags do nothing for hundreds of px.
       const rect = renderer.selectedImageWorldRect(rs, imgResizeHit);
       const startWidth = rect?.w ?? n.style.imageWidth ?? (att ? Math.min(att.w, MAX_IMAGE_W) : 0);
-      const cx = rect ? rect.x + rect.w / 2 : world.x;
-      const cy = rect ? rect.y + rect.h / 2 : world.y;
-      gesture.to({ kind: "resize-image", nodeId: imgResizeHit, startWorldX: world.x, startWorldY: world.y, centerX: cx, centerY: cy, startWidth }, "pointerdown");
+      // Which side of the ring was grabbed: the picture grows along THAT
+      // edge's own axis, one world unit per unit of pointer travel (a corner
+      // follows whichever axis moved more). Scaling by the distance from the
+      // centre raced ahead of the pointer when the shape grew from its
+      // top-left, and blew up on sideways wobble along a thin banner's edge.
+      const third = (lo: number, len: number, v: number): -1 | 0 | 1 => (v < lo + len / 3 ? -1 : v > lo + (2 * len) / 3 ? 1 : 0);
+      let edgeX = rect ? third(rect.x, rect.w, world.x) : 1;
+      let edgeY = rect ? third(rect.y, rect.h, world.y) : 1;
+      if (edgeX === 0 && edgeY === 0) edgeX = 1;
+      const aspect = rect && rect.h > 0 ? rect.w / rect.h : 1;
+      gesture.to({ kind: "resize-image", nodeId: imgResizeHit, startWorldX: world.x, startWorldY: world.y, edgeX, edgeY, aspect, startWidth }, "pointerdown");
       store.beginImageResize(imgResizeHit);
       // Keep the picture selected (its ring) while it is being resized.
       if (!(s.selection.length === 1 && s.selection[0] === imgResizeHit)) store.select(imgResizeHit, { additive: false });
@@ -1423,13 +1431,12 @@ export function CanvasView(): JSX.Element {
     if (gs.kind === "resize-image") {
       const s = store.getSnapshot();
       const world = screenToWorld(s.camera, sizeRef.current.w, sizeRef.current.h, x, y);
-      // Scale by the pointer's distance from the picture's centre, so every
-      // edge and corner of the ring grows outward and shrinks inward, in x
-      // AND y (it used to read dx only: left edges ran backwards).
-      const d0 = Math.hypot(gs.startWorldX - gs.centerX, gs.startWorldY - gs.centerY);
-      const d1 = Math.hypot(world.x - gs.centerX, world.y - gs.centerY);
-      const next = d0 > 4 ? gs.startWidth * (d1 / d0) : gs.startWidth + (world.x - gs.startWorldX);
-      store.setImageResizeDraft(gs.nodeId, next);
+      // Outward from the grabbed edge grows, inward shrinks, in x AND y (it
+      // used to read dx only: left edges ran backwards).
+      const byX = gs.edgeX * (world.x - gs.startWorldX);
+      const byY = gs.edgeY * (world.y - gs.startWorldY) * gs.aspect;
+      const grow = gs.edgeX && gs.edgeY ? (Math.abs(byX) >= Math.abs(byY) ? byX : byY) : gs.edgeX ? byX : byY;
+      store.setImageResizeDraft(gs.nodeId, gs.startWidth + grow);
       drag.moved = true;
       return;
     }

@@ -272,3 +272,63 @@ describe("diagram page growth keeps arrow bends in place", () => {
     expect(worldBends(store, rel.id)).toEqual(start);
   });
 });
+
+describe("moving diagram trees (review regressions)", () => {
+  const pos = (store: EditorStore, id: string) => ({ ...store.sheet.nodes[id].style.freeformPosition! });
+
+  it("nudging a root selected WITH its children moves the whole tree together", () => {
+    const { store, first } = newDiagram();
+    const b = store.diagramTab(first)!;
+    const c = store.diagramTab(first)!;
+    const before = [first, b, c].map((id) => pos(store, id));
+    store.selectMany([first, b, c]);
+    store.nudgeSelection(40, 10);
+    const after = [first, b, c].map((id) => pos(store, id));
+    after.forEach((p, i) => expect(p).toEqual({ x: before[i].x + 40, y: before[i].y + 10 }));
+  });
+
+  it("nudging only Tab children is a no-op: no undo step, nothing moves", () => {
+    const { store, first } = newDiagram();
+    const b = store.diagramTab(first)!;
+    const before = pos(store, b);
+    const undoBefore = store.getSnapshot().canUndo;
+    store.undo(); store.redo(); // settle history state
+    const rev = store.getSnapshot().canUndo;
+    store.select(b);
+    store.nudgeSelection(0, 50);
+    expect(pos(store, b)).toEqual(before);
+    store.undo();
+    // The undo took back the Tab, not an empty nudge: b is gone.
+    expect(store.sheet.nodes[b]).toBeUndefined();
+    expect([undoBefore, rev]).toEqual([true, true]);
+  });
+
+  it("a Tab child dropped into a container leaves the tree; its parent's column closes up", () => {
+    const { store, page, first } = newDiagram();
+    const b = store.diagramTab(first)!;
+    const c = store.diagramTab(first)!;
+    const g = store.diagramTab(b)!;
+    const p = store.sheet.nodes[page];
+    const box = store.createFreeformContainer(page, p.position.x + 900, p.position.y + 900)!;
+    const bx = store.sheet.nodes[box].position;
+    store.moveIntoFreeform(b, box, bx.x + 20, bx.y + 40);
+    expect(store.sheet.nodes[b].parentId).toBe(box);
+    expect(store.sheet.relationships.filter((r) => r.tree && (r.fromId === b || r.toId === b))).toEqual([]);
+    // c alone in first's column: centred on it again.
+    const f = store.sheet.nodes[first], cn = store.sheet.nodes[c];
+    const fh = measureNode(f, measurer).h, ch = measureNode(cn, measurer).h;
+    expect(Math.abs(cn.style.freeformPosition!.y + ch / 2 - (f.style.freeformPosition!.y + fh / 2))).toBeLessThanOrEqual(1);
+    expect(store.sheet.nodes[g].parentId).toBe(page);
+  });
+
+  it("a container that is a Tab child pushes its siblings when items inside make it grow", () => {
+    const { store, page, first } = newDiagram();
+    const p = store.sheet.nodes[page];
+    const box = store.createFreeformContainer(page, p.position.x + 600, p.position.y + 600)!;
+    store.diagramReparent(box, first);
+    store.diagramTab(first);
+    const bn = store.sheet.nodes[box];
+    for (let i = 0; i < 6; i++) store.createFreeformItem(box, bn.position.x + 40, bn.position.y + 60 + i * 120, "item " + i);
+    expect(overlaps(store, page)).toEqual([]);
+  });
+});

@@ -351,6 +351,15 @@ const DIAGRAM_SIBLING = 30;
 /** One draw.io page (A4 at 96 dpi), as the renderer's DIAGRAM_PAGE. */
 const DIAGRAM_PAGE_SIZE = { w: 827, h: 1169 };
 
+/** Two styles with the same values (shallow; nested values compared as JSON). */
+function sameStyle(a: Style, b: Style): boolean {
+  if (a === b) return true;
+  const ka = Object.keys(a).filter((k) => (a as Record<string, unknown>)[k] !== undefined);
+  const kb = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => JSON.stringify((a as Record<string, unknown>)[k]) === JSON.stringify((b as Record<string, unknown>)[k]));
+}
+
 export class EditorStore {
   private state: EditorState;
   private snap: EditorState;
@@ -905,7 +914,6 @@ export class EditorStore {
     const noPosCandidates = new Set<string>();
     const dirtyBoundsIds = new Set<string>();
     const sizeTouched = new Set<string>();
-    const treeNeutralOps = new Set<string>(["setPosition", "createRelationship", "deleteRelationship", "setRelationship", "moveNode", "deleteNode", "createNode"]);
     let pageBoundsInvalid = false;
     const trackOp = (op: Op): void => {
       if (!pageId) return;
@@ -967,7 +975,7 @@ export class EditorStore {
             // INSIDE a shape (an item of a container shape...), can resize
             // it: its tree is laid out again (it used to keep its old
             // place and overlap its siblings).
-            if (op.type === "setNodeImage" || (cur.id !== touched && !treeNeutralOps.has(op.type))) sizeTouched.add(cur.id);
+            if (op.type === "setNodeImage" || cur.id !== touched) sizeTouched.add(cur.id);
             break;
           }
           cur = cur.parentId ? this.sheet.nodes[cur.parentId] : undefined;
@@ -991,52 +999,6 @@ export class EditorStore {
       trace.error("execOps", `batch rolled back: ${e instanceof Error ? e.message : String(e)}`);
       throw e;
     }
-    // Diagram: whatever a command created as the CHILD of a shape (a code
-    // topic, a chart, an AI expansion, "New subtopic"...) becomes a shape of
-    // the page beside its parent, joined by a Tab arrow; anything put on the
-    // page without a place gets the middle of the view. Same history entry.
-    // A shape whose text or look changed may have grown (a longer title, a
-    // gallery that took pictures, a resize, a bigger font): its tree is laid
-    // out again. A move alone (position, pin) is not a change of size.
-    // Only a change of the MEASURED size counts: a fill, stroke or opacity
-    // change used to relayout the tree and snap hand-placed shapes back.
-    const resolveForSize = pageId ? imageResolver(this.sheet) : null;
-    const resizedBy = (id: string, style: Style, prev: Style): boolean => {
-      const n = this.sheet.nodes[id];
-      if (!n || !resolveForSize || n.parentId !== pageId) return false;
-      const a = measureNode({ ...n, style }, this.measurer, resolveForSize);
-      const b = measureNode({ ...n, style: prev }, this.measurer, resolveForSize);
-      return a.w !== b.w || a.h !== b.h;
-    };
-    // A Tab child has no place of its own, like a mind-map topic: whatever
-    // moved it (a group drag, a nudge, an edge resize...), its tree is laid
-    // out again and it goes back to its slot in the column.
-    const treeIdx = pageId ? this.getDiagramTreeIndex() : null;
-    const movedTreeChild = (id: string, style: Style, prev: Style): boolean => {
-      if (!treeIdx?.parent.has(id)) return false;
-      const a = style.freeformPosition, b = prev.freeformPosition;
-      return !!a && (!b || a.x !== b.x || a.y !== b.y);
-    };
-    const retitled = [
-      ...ops.flatMap((op) =>
-        op.type === "setTitle" || (op.type === "setStyle" && (resizedBy(op.id, op.style, op.prev) || movedTreeChild(op.id, op.style, op.prev))) ? [op.id]
-        // A Tab arrow drawn (a shape dragged onto a new parent): that tree.
-        : op.type === "createRelationship" && op.relationship.tree ? [op.relationship.fromId]
-        // A Tab arrow reconnected: the tree it left AND the one it joined.
-        : op.type === "setRelationship" && (op.relationship.tree || op.prev.tree)
-          && (op.relationship.fromId !== op.prev.fromId || op.relationship.toId !== op.prev.toId)
-          ? [op.prev.fromId, op.relationship.fromId, op.relationship.toId]
-        : []),
-      ...lostChildOf.filter((id) => this.sheet.nodes[id]),
-      ...sizeTouched,
-    ];
-    this.adoptIntoDiagramPage((op) => {
-      inverses.push(applyWithInverse(this.sheet, op));
-      ops.push(op);
-      trackOp(op);
-      const id = "id" in op ? op.id : null;
-      if (id) collect(id);
-    }, retitled, adoptCandidates, noPosCandidates);
     // Inner canvases grow before their enclosing canvas is measured.
     const depth = (id: string): number => {
       let n = this.model.node(id), count = 0;
@@ -1098,6 +1060,55 @@ export class EditorStore {
       if (width === grown.style.width && height === grown.style.height) continue;
       apply(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style: { ...grown.style, width, height }, prev: grown.style }));
     }
+    // The tree layout runs AFTER the canvases above have grown: a container
+    // shape that grew because an item was added inside it must push its Tab
+    // siblings apart too (its setStyle is in `ops` by now).
+    // Diagram: whatever a command created as the CHILD of a shape (a code
+    // topic, a chart, an AI expansion, "New subtopic"...) becomes a shape of
+    // the page beside its parent, joined by a Tab arrow; anything put on the
+    // page without a place gets the middle of the view. Same history entry.
+    // A shape whose text or look changed may have grown (a longer title, a
+    // gallery that took pictures, a resize, a bigger font): its tree is laid
+    // out again. A move alone (position, pin) is not a change of size.
+    // Only a change of the MEASURED size counts: a fill, stroke or opacity
+    // change used to relayout the tree and snap hand-placed shapes back.
+    const resolveForSize = pageId ? imageResolver(this.sheet) : null;
+    const resizedBy = (id: string, style: Style, prev: Style): boolean => {
+      const n = this.sheet.nodes[id];
+      if (!n || !resolveForSize || n.parentId !== pageId) return false;
+      const a = measureNode({ ...n, style }, this.measurer, resolveForSize);
+      const b = measureNode({ ...n, style: prev }, this.measurer, resolveForSize);
+      return a.w !== b.w || a.h !== b.h;
+    };
+    // A Tab child has no place of its own, like a mind-map topic: whatever
+    // moved it (a group drag, a nudge, an edge resize...), its tree is laid
+    // out again and it goes back to its slot in the column.
+    const treeIdx = pageId ? this.getDiagramTreeIndex() : null;
+    const movedTreeChild = (id: string, style: Style, prev: Style): boolean => {
+      if (!treeIdx?.parent.has(id)) return false;
+      const a = style.freeformPosition, b = prev.freeformPosition;
+      return !!a && (!b || a.x !== b.x || a.y !== b.y);
+    };
+    const retitled = [
+      ...ops.flatMap((op) =>
+        op.type === "setTitle" || (op.type === "setStyle" && (resizedBy(op.id, op.style, op.prev) || movedTreeChild(op.id, op.style, op.prev))) ? [op.id]
+        // A Tab arrow drawn (a shape dragged onto a new parent): that tree.
+        : op.type === "createRelationship" && op.relationship.tree ? [op.relationship.fromId]
+        // A Tab arrow reconnected: the tree it left AND the one it joined.
+        : op.type === "setRelationship" && (op.relationship.tree || op.prev.tree)
+          && (op.relationship.fromId !== op.prev.fromId || op.relationship.toId !== op.prev.toId)
+          ? [op.prev.fromId, op.relationship.fromId, op.relationship.toId]
+        : []),
+      ...lostChildOf.filter((id) => this.sheet.nodes[id]),
+      ...sizeTouched,
+    ];
+    this.adoptIntoDiagramPage((op) => {
+      inverses.push(applyWithInverse(this.sheet, op));
+      ops.push(op);
+      trackOp(op);
+      const id = "id" in op ? op.id : null;
+      if (id) collect(id);
+    }, retitled, adoptCandidates, noPosCandidates);
     // Diagram: the page is exactly the whole pages its shapes cover, on the
     // grid of the first page, which always stays (draw.io: an emptied page
     // goes away).
@@ -3780,6 +3791,17 @@ export class EditorStore {
     const actualParent = internal && node.parentId ? this.model.requireNode(node.parentId) : parent;
     const offset = { x: parent.position.x + px - actualParent.position.x, y: parent.position.y + py - actualParent.position.y };
     const ops: Op[] = [];
+    // Diagram: a Tab shape dropped into a container leaves the page's tree.
+    // Its Tab arrows go (the arrow from its parent, and those to its own
+    // children, which stay on the page as trees of their own) — kept, they
+    // dangled into the container and the parent's column kept a gap. Deleting
+    // them relays the trees they leave (execOps: lostChildOf).
+    const tree = this.getDiagramTreeIndex();
+    if (!internal && tree && node.parentId === tree.pageId && parentId !== tree.pageId) {
+      for (const r of this.sheet.relationships) {
+        if (r.tree && (r.fromId === id || r.toId === id)) ops.push(makeOp<Op & { type: "deleteRelationship" }>("deleteRelationship", { id: r.id, relationship: r }));
+      }
+    }
     if (!internal && node.parentId !== parentId) ops.push(makeOp<Op & { type: "moveNode" }>("moveNode", {
       id, fromParentId: node.parentId, fromIndex: node.parentId ? this.model.requireNode(node.parentId).childrenIds.indexOf(id) : 0,
       toParentId: parentId, toIndex: parent.childrenIds.length,
@@ -4538,13 +4560,16 @@ export class EditorStore {
     const up = idx?.parent.get(id);
     if (!idx || !up) return [];
     const page = this.model.requireNode(idx.pageId);
-    const sibs = idx.children.get(up) ?? [];
+    // Unique: duplicate Tab arrows to one shape would list it twice.
+    const sibs = [...new Set(idx.children.get(up) ?? [])];
     const resolve = imageResolver(this.sheet);
-    const others = sibs.filter((k) => k !== id);
     const midOf = (k: string): number => {
       const n = this.model.requireNode(k);
       return page.position.y + (n.style.freeformPosition?.y ?? 0) + measureNode(n, this.measurer, resolve).h / 2;
     };
+    // The order the user SEES (top to bottom), which in an older document
+    // with hand-placed children need not be the arrow order.
+    const others = sibs.filter((k) => k !== id).sort((p, q) => midOf(p) - midOf(q));
     const at = others.filter((k) => midOf(k) < centerY).length;
     const order = [...others.slice(0, at), id, ...others.slice(at)];
     const from = order.findIndex((k, i) => k !== sibs[i]);
@@ -4560,35 +4585,49 @@ export class EditorStore {
     ];
   }
 
+  /** setStyle ops for a command's moves (see resolveMoveStyles); unchanged shapes get no op. */
   private styleMoveOps(styles: Map<string, Style>): Op[] {
-    const extra = this.diagramMoveOps(styles);
     const ops: Op[] = [];
-    for (const [id, style] of styles) ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style, prev: this.model.requireNode(id).style }));
-    return [...ops, ...extra];
+    for (const [id, style] of this.resolveMoveStyles(styles)) {
+      const prev = this.model.requireNode(id).style;
+      if (sameStyle(style, prev)) continue; // no empty undo step, no dirty flag
+      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style, prev }));
+    }
+    return ops;
   }
 
-  private diagramMoveOps(styles: Map<string, Style>): Op[] {
+  /**
+   * Diagram: the styles a move command (align, distribute, nudge, Inspector
+   * X/Y, group drag) really leaves. A Tab child has no place of its own, so
+   * its own move is dropped; a moved tree ROOT carries its whole Tab tree by
+   * the same amount — selected children included (they used to be skipped
+   * AND reset, so the root left them behind).
+   */
+  private resolveMoveStyles(styles: Map<string, Style>): Map<string, Style> {
     const idx = this.getDiagramTreeIndex();
-    if (!idx) return [];
-    const extra: Op[] = [];
-    const moved = new Set(styles.keys());
-    for (const [id, style] of styles) {
+    if (!idx) return styles;
+    const out = new Map(styles);
+    const onPage = (id: string): MindNode | undefined => {
       const n = this.model.node(id);
-      if (!n || n.parentId !== idx.pageId) continue;
+      return n?.parentId === idx.pageId ? n : undefined;
+    };
+    for (const [id, style] of styles) {
+      const n = onPage(id);
+      if (n && idx.parent.has(id)) out.set(id, { ...style, freeformPosition: n.style.freeformPosition });
+    }
+    for (const [id, style] of styles) {
+      const n = onPage(id);
+      if (!n || idx.parent.has(id)) continue;
       const from = n.style.freeformPosition, to = style.freeformPosition;
       if (!from || !to || (from.x === to.x && from.y === to.y)) continue;
-      // A Tab child's place is the layout's: the move is dropped.
-      if (idx.parent.has(id)) { styles.set(id, { ...style, freeformPosition: from }); continue; }
       const dx = to.x - from.x, dy = to.y - from.y;
       for (const fid of this.diagramFollowers(id)) {
-        if (moved.has(fid)) continue;
-        moved.add(fid);
         const f = this.model.requireNode(fid), at = f.style.freeformPosition;
         if (!at) continue;
-        extra.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id: fid, style: { ...f.style, freeformPosition: { x: at.x + dx, y: at.y + dy } }, prev: f.style }));
+        out.set(fid, { ...(out.get(fid) ?? f.style), freeformPosition: { x: at.x + dx, y: at.y + dy } });
       }
     }
-    return extra;
+    return out;
   }
 
   /** Put the riding shapes back where they were before the drag. */
@@ -5136,14 +5175,19 @@ export class EditorStore {
       const style = next.get(id)!;
       if (style.freeformPosition?.x === node.style.freeformPosition?.x && style.freeformPosition?.y === node.style.freeformPosition?.y) continue;
       groupStylesOut.set(id, style);
-      const parent = node.parentId ? this.model.node(node.parentId) : undefined;
-      const fp = style.freeformPosition;
-      if (parent && fp) {
-        const sz = measureNode(node, this.measurer, resolve);
-        moved.push({ id, box: { x: parent.position.x + fp.x, y: parent.position.y + fp.y, w: sz.w, h: sz.h } });
-      }
     }
-    // Diagram: moved Tab children are pinned, their Tab subtrees ride along.
+    // Diagram: Tab children go back to their slots, roots carry their trees.
+    // Group adoption reads where the items END UP, not where they were
+    // dropped (a Tab child that snaps back must not join a group it left).
+    const resolved = this.resolveMoveStyles(groupStylesOut);
+    for (const id of groupStylesOut.keys()) {
+      const node = this.model.requireNode(id), style = resolved.get(id)!;
+      const fp = style.freeformPosition;
+      const parent = node.parentId ? this.model.node(node.parentId) : undefined;
+      if (!parent || !fp || sameStyle(style, node.style)) continue;
+      const sz = measureNode(node, this.measurer, resolve);
+      moved.push({ id, box: { x: parent.position.x + fp.x, y: parent.position.y + fp.y, w: sz.w, h: sz.h } });
+    }
     ops.push(...this.styleMoveOps(groupStylesOut));
     ops.push(...this.groupAdoptOps(moved));
     if (ops.length) this.execOps(ops);
@@ -6849,8 +6893,9 @@ export class EditorStore {
     if (!r) return;
     const node = this.model.node(r.nodeId);
     if (!node) return;
-    const w = node.style.imageWidth;
-    if (w !== undefined && w !== r.original.imageWidth) {
+    // Any real change counts — the picture width OR the shape width it pushed
+    // (a picture landing back on its stored width can still have widened it).
+    if (!sameStyle(node.style, r.original)) {
       this.execOps([
         makeOp<Op & { type: "setStyle" }>("setStyle", {
           id: r.nodeId,
@@ -6858,6 +6903,8 @@ export class EditorStore {
           prev: r.original,
         }),
       ]);
+      // Siblings make room now, not 30 ms later (a visible flash).
+      this.settleLayoutNow();
     } else {
       // click without a real change — restore, no op
       node.style = r.original;
