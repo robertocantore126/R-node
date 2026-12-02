@@ -4,6 +4,7 @@ import { inkPolyline, inkStrokes } from "../core/ink";
 import { connectorRibbon } from "../layout/connectorRibbon";
 import { groupBoxes, type Box } from "../layout/groups";
 import { getVisualFlags } from "../render/visualFlags";
+import { gridInk } from "../render/theme";
 import { nodeImageIds } from "../core/ops";
 /**
  * SVG export — the whole map as one vector document.
@@ -506,6 +507,8 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
     parts.push(`<rect x="${n3(minX)}" y="${n3(minY)}" width="${n3(width)}" height="${n3(height)}" fill="${esc(opts.background)}"/>`);
   }
 
+  let freeformDotIdx = 0;
+
   for (const p of placed) {
     if (!p.node.style.freeform) continue;
     // A diagram's page is the paper, not a canvas box: no frame, no "Freeform".
@@ -526,7 +529,13 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
       parts.push(`<text x="${n3(left ? p.x + 10 : p.x + p.w / 2)}" y="${n3(p.y + FREEFORM_HEADER / 2)}" text-anchor="${left ? "start" : "middle"}" dominant-baseline="middle" font-size="${p.node.style.fontSize ?? 13}" font-weight="600" fill="${esc(p.node.style.textColor ?? "#1a1a1a")}">${esc(p.node.title)}</text>`);
       continue;
     }
-    parts.push(`<rect x="${n3(p.x)}" y="${n3(p.y)}" width="${n3(p.w)}" height="${n3(p.h)}" rx="12" fill="${esc(p.node.style.fill ?? "#ffffff")}" stroke="${esc(p.node.style.stroke ?? "#94a3b8")}"/>`);
+    const fill = p.node.style.fill ?? "#ffffff";
+    const stroke = p.node.style.stroke ?? "#94a3b8";
+    const pid = `ff-dots-${++freeformDotIdx}`;
+    parts.push(`<rect x="${n3(p.x)}" y="${n3(p.y)}" width="${n3(p.w)}" height="${n3(p.h)}" rx="12" fill="${esc(fill)}" stroke="${esc(stroke)}"/>`);
+    parts.push(`<defs><pattern id="${pid}" patternUnits="userSpaceOnUse" x="${n3(p.x)}" y="${n3(p.y)}" width="20" height="20"><circle cx="10" cy="10" r="1.5" fill="${esc(gridInk(fill, 0.22))}"/></pattern></defs>`);
+    parts.push(`<rect x="${n3(p.x)}" y="${n3(p.y)}" width="${n3(p.w)}" height="${n3(p.h)}" rx="12" fill="url(#${pid})"/>`);
+    parts.push(`<rect x="${n3(p.x)}" y="${n3(p.y)}" width="${n3(p.w)}" height="${n3(p.h)}" rx="12" fill="none" stroke="${esc(stroke)}"/>`);
     parts.push(`<text x="${n3(p.x + 14)}" y="${n3(p.y + FREEFORM_HEADER / 2)}" dominant-baseline="middle" font-size="13" font-weight="600" fill="#1a1a1a">${esc(p.node.title || "Freeform")}</text>`);
   }
   // Connectors first, then relationships, so every box paints over the line

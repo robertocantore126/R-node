@@ -1742,31 +1742,44 @@ export class Renderer {
     ctx.restore();
   }
 
-  private drawGrid(theme: RenderTheme, state: RenderState): void {
+  private drawGrid(
+    theme: RenderTheme,
+    state: RenderState,
+    opts?: {
+      bounds?: { x0: number; y0: number; x1: number; y1: number };
+      origin?: { x: number; y: number };
+      scale?: number;
+    },
+  ): void {
     const pattern = state.grid ?? defaultGridPattern(theme);
     if (pattern === "none") return;
     const ctx = this.ctx;
-    const s = state.camera.scale;
-    const x0 = state.camera.x - state.viewW / 2 / s;
-    const x1 = state.camera.x + state.viewW / 2 / s;
-    const y0 = state.camera.y - state.viewH / 2 / s;
-    const y1 = state.camera.y + state.viewH / 2 / s;
+    const s = Math.max(0.01, opts?.scale ?? state.camera.scale);
+    const x0 = opts?.bounds ? opts.bounds.x0 : state.camera.x - state.viewW / 2 / s;
+    const x1 = opts?.bounds ? opts.bounds.x1 : state.camera.x + state.viewW / 2 / s;
+    const y0 = opts?.bounds ? opts.bounds.y0 : state.camera.y - state.viewH / 2 / s;
+    const y1 = opts?.bounds ? opts.bounds.y1 : state.camera.y + state.viewH / 2 / s;
+    if (x0 >= x1 || y0 >= y1) return;
+    const ox = opts?.origin?.x ?? 0;
+    const oy = opts?.origin?.y ?? 0;
     const custom = state.background !== undefined;
 
     const strokeLines = (step: number, color: string, skipEvery = 0): void => {
       ctx.strokeStyle = color;
       ctx.lineWidth = 1 / s;
       ctx.beginPath();
-      const sx = Math.floor(x0 / step), sy = Math.floor(y0 / step);
-      for (let i = sx; i * step <= x1; i++) {
+      const sx = Math.floor((x0 - ox) / step), sy = Math.floor((y0 - oy) / step);
+      for (let i = sx; ox + i * step <= x1; i++) {
         if (skipEvery && i % skipEvery === 0) continue;
-        ctx.moveTo(i * step, y0);
-        ctx.lineTo(i * step, y1);
+        const x = ox + i * step;
+        ctx.moveTo(x, y0);
+        ctx.lineTo(x, y1);
       }
-      for (let j = sy; j * step <= y1; j++) {
+      for (let j = sy; oy + j * step <= y1; j++) {
         if (skipEvery && j % skipEvery === 0) continue;
-        ctx.moveTo(x0, j * step);
-        ctx.lineTo(x1, j * step);
+        const y = oy + j * step;
+        ctx.moveTo(x0, y);
+        ctx.lineTo(x1, y);
       }
       ctx.stroke();
     };
@@ -1779,16 +1792,20 @@ export class Renderer {
     }
 
     if (pattern === "dots") {
-      let step = 20;
-      while (step * s < 12) step *= 2;
-      const r = 1.1 / s;
-      ctx.fillStyle = gridInk(theme.background, 0.22);
+      const step = 20;
+      const px = step * s;
+      if (px <= 4) return;
+      const r = 1.5;
+      const alpha = 0.22 * Math.min(1, (px - 4) / 3);
+      ctx.fillStyle = gridInk(theme.background, alpha);
       ctx.beginPath();
-      const sx = Math.floor(x0 / step), sy = Math.floor(y0 / step);
-      for (let i = sx; i * step <= x1 + step; i++) {
-        for (let j = sy; j * step <= y1 + step; j++) {
-          ctx.moveTo(i * step + r, j * step);
-          ctx.arc(i * step, j * step, r, 0, Math.PI * 2);
+      const sx = Math.floor((x0 - ox) / step), sy = Math.floor((y0 - oy) / step);
+      for (let i = sx; ox + i * step <= x1 + step; i++) {
+        const cx = ox + i * step;
+        for (let j = sy; oy + j * step <= y1 + step; j++) {
+          const cy = oy + j * step;
+          ctx.moveTo(cx + r, cy);
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
         }
       }
       ctx.fill();
@@ -2273,7 +2290,7 @@ export class Renderer {
     ctx.restore();
   }
 
-  private drawFreeform(theme: RenderTheme, p: Placed, state?: RenderState): void {
+  private drawFreeform(theme: RenderTheme, p: Placed, state?: RenderState, useBoxBounds = false): void {
     // A diagram's page is painted as draw.io paper under everything
     // (drawDiagramPages), not as a canvas box with a title band.
     if (state && isDiagramPage(state.sheet, p.node.id)) return;
@@ -2312,16 +2329,30 @@ export class Renderer {
     ctx.beginPath();
     ctx.roundRect(p.x, p.y, p.w, p.h, 12);
     ctx.fill();
-    // The diagram paper's grid, under the items (lines when the map has none).
+    // Freeform paper always shows static world-space dots under the items.
     if (state) {
-      const fill = ctx.fillStyle as string;
-      const pattern = (state.grid ?? defaultGridPattern(theme)) === "none" ? "lines" : state.grid;
-      ctx.save();
-      ctx.clip();
-      this.drawGrid({ ...theme, background: fill }, { ...state, background: fill, grid: pattern });
-      ctx.restore();
-      ctx.beginPath();
-      ctx.roundRect(p.x, p.y, p.w, p.h, 12);
+      const fill = typeof ctx.fillStyle === "string" ? ctx.fillStyle : paperColor(theme, state.background);
+      const s = Math.max(0.01, useBoxBounds ? this.curScale : state.camera.scale);
+      const bounds = useBoxBounds
+        ? { x0: p.x, y0: p.y, x1: p.x + p.w, y1: p.y + p.h }
+        : {
+            x0: Math.max(p.x, state.camera.x - state.viewW / 2 / s),
+            y0: Math.max(p.y, state.camera.y - state.viewH / 2 / s),
+            x1: Math.min(p.x + p.w, state.camera.x + state.viewW / 2 / s),
+            y1: Math.min(p.y + p.h, state.camera.y + state.viewH / 2 / s),
+          };
+      if (bounds.x0 < bounds.x1 && bounds.y0 < bounds.y1) {
+        ctx.save();
+        ctx.clip();
+        this.drawGrid(
+          { ...theme, background: fill },
+          { ...state, background: fill, grid: "dots" },
+          { bounds, origin: { x: p.x, y: p.y }, scale: s },
+        );
+        ctx.restore();
+        ctx.beginPath();
+        ctx.roundRect(p.x, p.y, p.w, p.h, 12);
+      }
     }
     ctx.stroke();
     ctx.fillStyle = theme.text;
@@ -5751,7 +5782,7 @@ export class Renderer {
     const byId = new Map(all.map((p) => [p.node.id, p]));
     this.curDiagram = state.sheet.structure.structureType === "diagram";
     this.curSheet = state.sheet;
-    for (const p of all) if (p.node.style.freeform) this.drawFreeform(theme, p);
+    for (const p of all) if (p.node.style.freeform) this.drawFreeform(theme, p, state, true);
     this.drawGroupFills({ ...state, showHidden: true, camera: { ...state.camera, scale: 1 } }, byId);
     // Diagram arrows (both ends in a canvas) go over the boxes, as on screen.
     const inCanvas = (rel: Relationship): boolean => !!freeformOwner(state.sheet, rel.fromId) && !!freeformOwner(state.sheet, rel.toId);
