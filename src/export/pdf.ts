@@ -1,5 +1,6 @@
 import { phoneMapPages } from "./pdfPhone";
 import { endpointFreeformOwner, FREEFORM_HEADER, isBarePicture, isDiagramPage } from "../core/freeform";
+import { isOrbit } from "../core/orbit";
 import { diagramShapePath, isDiagramShape, pdfPathOps } from "../core/diagramShapes";
 import { inkPolyline, inkStrokes } from "../core/ink";
 import { borderDash, DEFAULT_GROUP_BORDER_WIDTH, GROUP_FILL_ALPHA, groupDash, groupLabel, type Group, type ResolvedBorder } from "../core/types";
@@ -1151,7 +1152,7 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
     for (const p of placed) {
       if (!p.node.parentId) continue;
       const parent = byId.get(p.node.parentId);
-      if (!parent || parent.node.style.freeform) continue;
+      if (!parent || parent.node.style.freeform || (p.node.style.orbit && isOrbit(sheet, p.node))) continue;
       const curve = connectorCurve(parent, p, sheet);
       if (!curveTouches(curve, pg.top, pg.height) || (phone && (Math.max(curve.p0.x,curve.p1.x,curve.p2.x,curve.p3.x)<pg.left || Math.min(curve.p0.x,curve.p1.x,curve.p2.x,curve.p3.x)>pg.left+pg.width))) continue;
       const color = opts.linkColorOf(p.node.id);

@@ -24,6 +24,7 @@
  *  - freeform: nothing — manual positions only.
  */
 import { freeformOwner, freeformOffset } from "../core/freeform";
+import { clampOrbit, isOrbit } from "../core/orbit";
 import { groupLabel, groupRuns, type MindNode, type Sheet } from "../core/types";
 import { CHART_NOTE_GAP, GROUP_LABEL_H, GROUP_PAD, imageResolver, measureNode, positionedImageSlots, type TextMeasurer } from "./measure";
 import { chartSlotNote, freeformNote } from "../core/chartNotes";
@@ -84,6 +85,15 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
   const levelGap = (parentId: string): number => (diagram ? DIAGRAM_LEVEL_GAP : parentId === sheet.rootNodeId ? LEVEL_GAP_ROOT : LEVEL_GAP);
   /** Distance between sibling branches under `parentId`. */
   const siblingGap = (parentId: string): number => (diagram ? DIAGRAM_SIBLING_GAP : parentId === sheet.rootNodeId ? SIBLING_GAP_ROOT : SIBLING_GAP);
+
+  /**
+   * The children that take a slot in the branch. Gravitating ones
+   * (Style.orbit) sit on their parent's box instead: placeOrbits.
+   */
+  const kidsOf = (n: MindNode): MindNode[] =>
+    n.childrenIds.map((c) => sheet.nodes[c]).filter((c): c is MindNode => !!c && !(c.style.orbit && isOrbit(sheet, c)));
+  /** No branch to lay out under `n`: a canvas, folded, or only gravitating children. */
+  const leaf = (n: MindNode): boolean => n.style.freeform || n.collapsed || kidsOf(n).length === 0;
 
   const isAuto = (id: string): boolean => {
     const n = sheet.nodes[id];
@@ -170,11 +180,11 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     const n = sheet.nodes[id];
     if (!n) return 0;
     const h = size(n).h;
-    if (n.style.freeform || n.collapsed || n.childrenIds.length === 0) {
+    if (leaf(n)) {
       cacheH.set(id, h);
       return h;
     }
-    const kids = n.childrenIds.map((c) => sheet.nodes[c]).filter((c): c is MindNode => !!c);
+    const kids = kidsOf(n);
     // In a mind map, descendants of a non-central topic run in a vertical
     // column beside that topic. The topic is therefore centered against the
     // child column, not surrounded by the root-style straddle gaps. Using
@@ -193,11 +203,11 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     const n = sheet.nodes[id];
     if (!n) return 0;
     const w = size(n).w;
-    if (n.style.freeform || n.collapsed || n.childrenIds.length === 0) {
+    if (leaf(n)) {
       cacheW.set(id, w);
       return w;
     }
-    const kids = n.childrenIds.map((c) => sheet.nodes[c]).filter((c): c is MindNode => !!c);
+    const kids = kidsOf(n);
     const childWidths = kids.map((kid) => slotW(kid.id));
     const blockW = Math.max(w, childWidths.reduce((acc, v) => acc + v, 0) + siblingGap(id) * Math.max(0, kids.length - 1));
     cacheW.set(id, blockW);
@@ -237,6 +247,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
   }
 
   if (st.structureType === "mindmap") resolveIntersections(root.id);
+  if (!diagram) placeOrbits();
   placeFreeformContents();
 
   // Bounds first: a note is drawn only while it is open, so it must not
@@ -284,6 +295,52 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     }
   }
 
+  /**
+   * Gravitating children (Style.orbit) go onto their parent's box, at their
+   * stored offset clamped to the 2/3 rule against the CURRENT sizes (the
+   * parent may have shrunk since). Their own ordinary children branch out
+   * beside them, on the side of the parent they lean to. Parents first, so
+   * a gravitating topic's own gravitating children follow it.
+   */
+  function placeOrbits(): void {
+    const dir = st.orientation === "horizontal" ? "right" : "down";
+    const visit = (id: string, hops: number): void => {
+      const parent = sheet.nodes[id];
+      if (!parent || parent.collapsed || parent.style.freeform || hops > 4096) return;
+      const origin = positions.get(id) ?? parent.position;
+      const ps = size(parent);
+      for (const childId of parent.childrenIds) {
+        const kid = sheet.nodes[childId];
+        if (!kid) continue;
+        if (kid.style.orbit && isOrbit(sheet, kid)) {
+          const ks = size(kid);
+          const off = clampOrbit(kid.style.orbit, ps, ks);
+          const at = { x: origin.x + off.x, y: origin.y + off.y };
+          if (kidsOf(kid).length > 0 && !kid.collapsed) {
+            const cx = at.x + ks.w / 2, cy = at.y + ks.h / 2;
+            if (st.structureType === "mindmap") placeMindmap(kid.id, cx, cy, cx >= origin.x + ps.w / 2 ? 1 : -1);
+            else placeHierarchical(kid.id, cx, cy, dir);
+            // Placed from the CENTRE given above whatever the pin says.
+            const now = positions.get(kid.id);
+            if (now && (now.x !== at.x || now.y !== at.y)) shiftPlaced(kid.id, at.x - now.x, at.y - now.y);
+          }
+          positions.set(kid.id, at);
+        }
+        visit(childId, hops + 1);
+      }
+    };
+    /** Move an already-placed branch (not its gravitating children: visit follows). */
+    const shiftPlaced = (id: string, dx: number, dy: number): void => {
+      const n = sheet.nodes[id];
+      const p = positions.get(id);
+      if (!n || !p) return;
+      positions.set(id, { x: p.x + dx, y: p.y + dy });
+      if (!n.collapsed) for (const kid of kidsOf(n)) shiftPlaced(kid.id, dx, dy);
+    };
+    visit(root.id, 0);
+    for (const n of Object.values(sheet.nodes)) if (!n.parentId && n.id !== root.id) visit(n.id, 0);
+  }
+
   function placeFreeformContents(): void {
     // Content coordinates are local to their parent, unaffected by auto layout.
     const placeContents = (id: string): void => {
@@ -311,8 +368,8 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     const { w, h } = size(n);
     positions.set(id, isAuto(id) ? { x: cx - w / 2, y: cy - h / 2 } : { x: n.position.x, y: n.position.y });
 
-    if (n.style.freeform || n.collapsed || n.childrenIds.length === 0) return;
-    const kids = n.childrenIds.map((c) => sheet.nodes[c]).filter((c): c is MindNode => !!c);
+    if (leaf(n)) return;
+    const kids = kidsOf(n);
 
     if (side === 0) {
       const manualKids = kids.filter((k) => !isAuto(k.id));
@@ -424,8 +481,8 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
       cy = n.position.y + h / 2;
     }
 
-    if (n.style.freeform || n.collapsed || n.childrenIds.length === 0) return;
-    const kids = n.childrenIds.map((c) => sheet.nodes[c]).filter((c): c is MindNode => !!c);
+    if (leaf(n)) return;
+    const kids = kidsOf(n);
 
     if (dir === "right" && diagram) {
       // One column beside the parent, centred on it (draw.io tree layout):
@@ -466,7 +523,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
         const h = size(node).h;
         minY = Math.min(minY, p.y);
         maxY = Math.max(maxY, p.y + h);
-        if (!node.collapsed && !node.style.freeform) for (const childId of node.childrenIds) visit(childId);
+        if (!node.collapsed && !node.style.freeform) for (const kid of kidsOf(node)) visit(kid.id);
       };
       visit(id);
       // The group room counts as part of the branch, or the collision pass
@@ -481,14 +538,15 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
         const p = positions.get(id) ?? { x: node.position.x, y: node.position.y };
         positions.set(id, { x: p.x, y: p.y + dy });
       }
-      if (!node.collapsed && !node.style.freeform) for (const childId of node.childrenIds) shiftAutoSubtree(childId, dy);
+      if (!node.collapsed && !node.style.freeform) for (const kid of kidsOf(node)) shiftAutoSubtree(kid.id, dy);
     };
 
     const resolveNode = (parentId: string): void => {
       const parent = sheet.nodes[parentId];
       if (!parent || parent.collapsed || parent.style.freeform) return;
-      for (const childId of parent.childrenIds) resolveNode(childId);
-      const children = parent.childrenIds.map((id) => sheet.nodes[id]).filter((n): n is MindNode => !!n && positions.has(n.id));
+      const slotted = kidsOf(parent);
+      for (const kid of slotted) resolveNode(kid.id);
+      const children = slotted.filter((n) => positions.has(n.id));
       if (children.length < 2) return;
 
       const parentPosition = positions.get(parentId) ?? { x: parent.position.x, y: parent.position.y };

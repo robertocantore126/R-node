@@ -1,4 +1,5 @@
 import { endpointFreeformOwner, FREEFORM_HEADER, freeformOwner, isBarePicture, isDiagramPage } from "../core/freeform";
+import { isOrbit } from "../core/orbit";
 import { diagramShapePath, isDiagramShape, svgPathData } from "../core/diagramShapes";
 import { inkPolyline, inkStrokes } from "../core/ink";
 import { connectorRibbon } from "../layout/connectorRibbon";
@@ -547,7 +548,8 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
   for (const p of placed) {
     if (!p.node.parentId) continue;
     const parent = byId.get(p.node.parentId);
-    if (parent && !parent.node.style.freeform) {
+    // A gravitating topic sits on its parent: no connector (core/orbit.ts).
+    if (parent && !parent.node.style.freeform && !(p.node.style.orbit && isOrbit(sheet, p.node))) {
       const color = opts.linkColorOf(p.node.id);
       const res = connector(parent, p, sheet, color, vflags.taper);
       parts.push(res.svg);

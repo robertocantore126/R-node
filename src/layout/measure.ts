@@ -141,6 +141,19 @@ export const MAX_CODE_W = 720;
  */
 export const BLOCK_GAP_FACTOR = 0.6;
 export const MIN_TOPIC_W = 84;
+/**
+ * How far a topic's fixed floors (MIN_TOPIC_W, the 28 px minimum height, the
+ * strut) shrink with its text: 1 from 14 px up, proportional below. Text
+ * scaled down (free transform, or a small font) then gets a box to match
+ * instead of a fixed 84 x 28 card around tiny letters.
+ */
+export function minSizeScale(fontSize: number): number {
+  return Math.max(0.05, Math.min(1, fontSize / 14));
+}
+/** The narrowest a normal topic gets at this style's font size. */
+export function minTopicWidth(style: { fontSize?: number }): number {
+  return Math.round(MIN_TOPIC_W * minSizeScale(style.fontSize ?? 14));
+}
 /** The floor for a fixed-size diagram shape inside a freeform canvas. */
 export const FREEFORM_MIN_W = 16;
 export const MAX_TOPIC_W = 280;
@@ -1470,14 +1483,16 @@ function measureTopicUncached(
   // resize); the height always follows the wrapped content.
   // A fixed box in a freeform canvas (width AND height set: a diagram shape)
   // may be narrower than a map topic — draw.io icons and small symbols are.
-  const minW = style.width && style.height && style.freeformPosition ? FREEFORM_MIN_W : MIN_TOPIC_W;
+  const k = minSizeScale(fontSize);
+  const minTopicW = minTopicWidth(style);
+  const minW = style.width && style.height && style.freeformPosition ? FREEFORM_MIN_W : minTopicW;
   // Free-transform text of a canvas keeps its line breaks when a drag scales
   // it: the auto-wrap limit follows the font (MAX_TOPIC_W at 14 px). The text
   // column scales exactly with the font and the padding, since the drag scales
   // both; only the fixed TEXT_INSET is kept out of the product. A map topic
   // keeps the fixed limit.
   const autoMaxW = style.freeformPosition && style.freeTransform !== false
-    ? Math.max(MIN_TOPIC_W, (MAX_TOPIC_W - TEXT_INSET) * (fontSize / 14) + TEXT_INSET)
+    ? Math.max(minTopicW, (MAX_TOPIC_W - TEXT_INSET) * (fontSize / 14) + TEXT_INSET)
     : MAX_TOPIC_W;
   const maxW = style.width ? Math.max(minW, style.width) : autoMaxW;
   const textW = Math.max(24, maxW - pad * 2 - TEXT_INSET - sidePadW);
@@ -1492,7 +1507,7 @@ function measureTopicUncached(
   // could. With no side images sidePadW is 0 and this is the old formula.
   let w = style.width
     ? Math.max(minW, style.width)
-    : Math.min(autoMaxW, Math.max(MIN_TOPIC_W, Math.ceil(maxLineW) + pad * 2 + TEXT_INSET)) + sidePadW;
+    : Math.min(autoMaxW, Math.max(minTopicW, Math.ceil(maxLineW) + pad * 2 + TEXT_INSET)) + sidePadW;
   // The middle column must fit the top/bottom images and the gallery grid
   // (the side columns are already part of sidePadW). The grid's own width is
   // already bounded — GALLERY_COLS cells by default, or an explicit `cols` —
@@ -1500,7 +1515,7 @@ function measureTopicUncached(
   const maxTopBotW = Math.max(slots.top?.w ?? 0, slots.bottom?.w ?? 0, gallery?.w ?? 0);
   if (maxTopBotW > 0) w = Math.max(w, maxTopBotW + pad * 2 + sidePadW);
   // ... and it can never collapse below the minimum text width.
-  w = Math.max(w, sidePadW + (24 + TEXT_INSET) + pad * 2);
+  w = Math.max(w, sidePadW + (24 * k + TEXT_INSET) + pad * 2);
   // A grid or a top/bottom image wider than the text clamp widened the box
   // AFTER the text was wrapped. The canvas and the editing overlay wrap at the
   // box they are given (renderer: `p.w - pad*2 - TEXT_INSET - sidePadW`), so
@@ -1529,7 +1544,7 @@ function measureTopicUncached(
 
   // With an image the box is content + padding; without one, the previous
   // formula is untouched (the strut line included).
-  let h = style.height ?? Math.max(28, contentH > 0 ? contentH + pad * 2 + 4 : textH + pad * 2 + 4);
+  let h = style.height ?? Math.max(28 * k, contentH > 0 ? contentH + pad * 2 + 4 * k : textH + pad * 2 + 4 * k);
 
   const shape = style.shape ?? "rounded";
   if (shape === "circle") {
@@ -1546,8 +1561,10 @@ function measureTopicUncached(
   const sx = style.textScaleX ?? 1;
   const sy = style.textScaleY ?? 1;
   if (sx !== 1 || sy !== 1) {
-    w = Math.max(16, Math.round(w * sx));
-    h = Math.max(16, Math.round(h * sy));
+    // The floor shrinks with the text like the others (minSizeScale).
+    const floor = 16 * k;
+    w = Math.max(floor, Math.round(w * sx));
+    h = Math.max(floor, Math.round(h * sy));
   }
   return { w, h };
 }

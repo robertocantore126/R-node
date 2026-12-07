@@ -15,7 +15,7 @@ import { getAssetStore } from "../persist/assets";
 import { screenToWorld, wheelZoomFactor, worldToScreen } from "../render/viewport";
 import { imageResolver, measureNode } from "../layout/mindmap";
 import { anchorAt, borderAnchor, dragElbowSegment, innerPoints, worldWaypoints } from "../layout/relationship";
-import { createCanvasTextMeasurer, chartGrowDelta, chartGrowPitch, chartSlotIndex, GALLERY_CAPTION_SIZE, galleryInsertIndex, GROUP_LABEL_FONT, MAX_IMAGE_W, MIN_TOPIC_W } from "../layout/measure";
+import { createCanvasTextMeasurer, chartGrowDelta, chartGrowPitch, chartSlotIndex, GALLERY_CAPTION_SIZE, galleryInsertIndex, GROUP_LABEL_FONT, MAX_IMAGE_W, minTopicWidth } from "../layout/measure";
 import { isDescendantOf } from "../core/tree";
 import { slotKey } from "../core/ops";
 import { nearestImageSide } from "./imageDrop";
@@ -401,6 +401,7 @@ export function CanvasView(): JSX.Element {
     else if (g.kind === "resize-topic") store.cancelResize();
     else if (g.kind === "resize-freeform") store.cancelCanvasResize();
     else if (g.kind === "resize-item") store.cancelItemResize();
+    else if (g.kind === "transform-topic") store.cancelTopicTransform();
     else if (g.kind === "rotate-item") store.cancelItemRotate();
     else if (g.kind === "resize-image") store.cancelImageResize();
     else if (g.kind === "move-image") store.setDrop(null);
@@ -915,6 +916,32 @@ export function CanvasView(): JSX.Element {
   };
 
   /**
+   * Free transform of a mind-map topic: with Ctrl held, any corner or edge of
+   * a selected topic's box is a handle (canvas items have their own drawn
+   * handles, see canvasCornerAt).
+   */
+  const topicTransformAt = (wx: number, wy: number): { id: string; corner: ResizeHandle; rotate?: boolean } | null => {
+    const s = store.getSnapshot();
+    if (s.editingId || s.relFrom) return null;
+    const renderer = rendererRef.current;
+    if (!renderer) return null;
+    const rs = currentRenderState();
+    const reach = 8 / s.camera.scale;
+    for (const id of s.selection) {
+      if (!store.canTopicTransform(id)) continue;
+      const r = renderer.nodeWorldRect(rs, id);
+      if (!r) continue;
+      if (wx < r.x - reach || wx > r.x + r.w + reach || wy < r.y - reach || wy > r.y + r.h + reach) continue;
+      const west = Math.abs(wx - r.x) < reach, east = Math.abs(wx - r.x - r.w) < reach;
+      const north = Math.abs(wy - r.y) < reach, south = Math.abs(wy - r.y - r.h) < reach;
+      const v = north ? "n" : south ? "s" : "";
+      const h = west ? "w" : east ? "e" : "";
+      if (v || h) return { id, corner: (v + h) as ResizeHandle };
+    }
+    return null;
+  };
+
+  /**
    * The selected relationship as the bend gesture would leave it with the
    * pointer at `world`. Bends snap to the grid (Alt: free); waypoints are
    * stored relative to their origin (the source's canvas).
@@ -1060,6 +1087,15 @@ export function CanvasView(): JSX.Element {
       trace.applied("pointerdown:canvas-resize", { id: corner.id, corner: c4 });
       return;
     }
+    const topicT = (e.ctrlKey || e.metaKey) && !imgFirst && !corner && e.button === 0 ? topicTransformAt(world.x, world.y) : null;
+    if (topicT) {
+      if (s.editingId) store.commitEdit();
+      gesture.to({ kind: "transform-topic", nodeId: topicT.id, corner: topicT.corner, startScreenX: x, startScreenY: y }, "pointerdown");
+      store.beginTopicTransform(topicT.id, topicT.corner);
+      setResizeHover(false);
+      trace.applied("pointerdown:topic-transform", { id: topicT.id, corner: topicT.corner });
+      return;
+    }
     if ((s.mode === "ink" || eraserEnd) && !s.relFrom) {
       const canvasId = inkCanvasAt(world.x, world.y);
       if (canvasId) {
@@ -1193,7 +1229,7 @@ export function CanvasView(): JSX.Element {
           nodeId: resizeHit.id,
           side: resizeHit.side,
           startWorldX: world.x,
-          startWidth: n.style.width ?? Math.max(MIN_TOPIC_W, rect.w - shapeWidthAllowance(n)),
+          startWidth: n.style.width ?? Math.max(minTopicWidth(n.style), rect.w - shapeWidthAllowance(n)),
           startX: rect.x,
         },
         "pointerdown"
@@ -1483,6 +1519,12 @@ export function CanvasView(): JSX.Element {
       drag.moved = true;
       return;
     }
+    if (gs.kind === "transform-topic") {
+      const scale = store.getSnapshot().camera.scale;
+      store.setTopicTransformDraft((x - gs.startScreenX) / scale, (y - gs.startScreenY) / scale, e.shiftKey);
+      drag.moved = true;
+      return;
+    }
     if (gs.kind === "resize-freeform") {
       // Screen deltas, not world points: a top/left drag may move the camera
       // (to keep the content still), which would shift every world point.
@@ -1626,7 +1668,7 @@ export function CanvasView(): JSX.Element {
       const rs = currentRenderState();
       const rh = renderer?.hitTestResize(rs, w.x, w.y) ?? null;
       const ih = renderer?.hitTestImageResize(rs, w.x, w.y) ?? null;
-      const canvasCorner = renderer ? canvasCornerAt(w.x, w.y) : null;
+      const canvasCorner = renderer ? (canvasCornerAt(w.x, w.y) ?? ((e.ctrlKey || e.metaKey) ? topicTransformAt(w.x, w.y) : null)) : null;
       setResizeHover(!!rh);
       const onRelHandle = !!renderer && (!!renderer.hitTestConnectHandle(rs, w.x, w.y) || !!renderer.hitTestRelEnd(rs, w.x, w.y));
       const slider = renderer?.hitTestChartGrow(rs, w.x, w.y) ?? null;
@@ -1699,6 +1741,16 @@ export function CanvasView(): JSX.Element {
       const owner = freeformOwner(store.sheet, dragging)!;
       const at = snapInCanvas(owner, world.x - gs.grabOffsetX, world.y - gs.grabOffsetY, e.altKey);
       store.setNodeDragDraft(dragging, at.x, at.y);
+      return;
+    }
+
+    // Gravitating topics (core/orbit.ts): a child held over its own parent
+    // lands ON its box; a gravitating one carried over its parent or over
+    // empty space stays on it, clamped to the 2/3 rule. Over any other topic
+    // the ordinary drop applies, and the drop makes it a normal child again.
+    if (draggedNode?.parentId && store.canOrbit(dragging) && (hit === draggedNode.parentId || (!hit && draggedNode.style.orbit))) {
+      store.setDrop({ mode: "orbit", nodeId: draggedNode.parentId });
+      store.setOrbitDraft(dragging, world.x - gs.grabOffsetX, world.y - gs.grabOffsetY);
       return;
     }
 
@@ -1832,6 +1884,7 @@ export function CanvasView(): JSX.Element {
     if (gs.kind === "resize-topic") return store.commitResize();
     if (gs.kind === "resize-freeform") return store.commitCanvasResize();
     if (gs.kind === "resize-item") return store.commitItemResize();
+    if (gs.kind === "transform-topic") return store.commitTopicTransform();
     if (gs.kind === "rotate-item") return store.commitItemRotate();
     if (gs.kind === "pan") return;
     // Gallery cell dropped (T25). A plain click never moves anything: the
@@ -2324,7 +2377,7 @@ export function CanvasView(): JSX.Element {
             gesture.state.kind === "connect" ? "crosshair"
             : gesture.state.kind === "chart-grow" ? (gesture.state.grow === "col" ? "ew-resize" : "ns-resize")
             : gesture.state.kind === "rotate-item" || gesture.state.kind === "boundary-drag" ? "grabbing"
-            : gesture.state.kind === "resize-freeform" || gesture.state.kind === "resize-item" ? (
+            : gesture.state.kind === "resize-freeform" || gesture.state.kind === "resize-item" || gesture.state.kind === "transform-topic" ? (
               gesture.state.corner === "n" || gesture.state.corner === "s" ? "ns-resize"
               : gesture.state.corner === "w" || gesture.state.corner === "e" ? "ew-resize"
               : gesture.state.corner === "nw" || gesture.state.corner === "se" ? "nwse-resize" : "nesw-resize"

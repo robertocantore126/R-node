@@ -43,9 +43,13 @@ export function connectorRibbon(
   ex: number,
   ey: number,
   depth: number,
-  vertical: boolean
+  vertical: boolean,
+  /** Width factors at the parent end and the child end (a topic scaled down to small text gets a thinner end). */
+  scale0 = 1,
+  scale1 = 1
 ): ConnectorRibbon {
-  const [w0, w1] = taperWidthsForDepth(depth);
+  const [d0, d1] = taperWidthsForDepth(depth);
+  const w0 = d0 * scale0, w1 = d1 * scale1;
   const h0 = w0 * 0.5;
   const h1 = w1 * 0.5;
   const hm = (h0 + h1) / 2;

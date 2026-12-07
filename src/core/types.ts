@@ -293,6 +293,13 @@ export interface Style {
   /** Legacy (read by nothing): a Tab child once moved by hand. Tab children
    *  now always take their slot in the tree layout, like mind-map topics. */
   diagramPinned?: boolean;
+  /**
+   * A "gravitating" child: instead of taking a slot in its parent's branch it
+   * sits ON the parent's box, at this offset of its top-left from the
+   * parent's top-left. At most 2/3 of it may stick out on each axis (the
+   * layout clamps; see core/orbit.ts). No connector is drawn to it.
+   */
+  orbit?: { x: number; y: number };
   /** When true on a freeform item, corner-resizing scales text size proportionally instead of only resizing the box. */
   freeTransform?: boolean;
   /** Non-uniform horizontal/vertical text stretch factor (1 = normal). */

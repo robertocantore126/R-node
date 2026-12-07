@@ -1,6 +1,7 @@
 import { endpointFreeformOwner, freeformOwner, FREEFORM_HEADER, isBarePicture, isDiagramPage, isFreeTransform } from "../core/freeform";
 import { diagramShapePath, isDiagramShape, tracePath } from "../core/diagramShapes";
 import { inkPolyline, inkStrokes } from "../core/ink";
+import { isOrbit } from "../core/orbit";
 import type { InkStroke } from "../core/types";
 import { quizMistakeNodeIds } from "../core/quiz";
 import { chartNoteRoot, chartSlotNote, freeformNote, isChartNote, openChartNote } from "../core/chartNotes";
@@ -21,7 +22,7 @@ import { nodeImageIds } from "../core/ops";
 import { nodeRuns, OWN_LABEL_LINE, OWN_LABEL_PAD, wrapPlainLines } from "../core/text";
 import { resolvePaint } from "../core/shapeArt";
 import { asCodeLang, tokenize, type CodeLang } from "../core/codeHighlight";
-import { GROUP_LABEL_FONT, GROUP_LABEL_H, GROUP_LABEL_INSET, CODE_FONT_STACK, CODE_TITLEBAR_H, captionLines, createCanvasTextMeasurer, FONT_STACK, GALLERY_CAPTION_LINE_H, GALLERY_CAPTION_SIZE, GALLERY_GAP, CHART_NOTE_MARK, CHART_SLOT_ALPHA, chartGrowHandles, chartGrowPitch, CHART_COLS, imageResolver, LINE_HEIGHT_FACTOR, MAX_IMAGE_W, measureNode, positionedImageSlots, TEXT_INSET, wrapRunLines, type TextMeasurer } from "../layout/measure";
+import { GROUP_LABEL_FONT, GROUP_LABEL_H, GROUP_LABEL_INSET, CODE_FONT_STACK, CODE_TITLEBAR_H, captionLines, createCanvasTextMeasurer, FONT_STACK, GALLERY_CAPTION_LINE_H, GALLERY_CAPTION_SIZE, GALLERY_GAP, CHART_NOTE_MARK, CHART_SLOT_ALPHA, chartGrowHandles, chartGrowPitch, CHART_COLS, imageResolver, LINE_HEIGHT_FACTOR, MAX_IMAGE_W, measureNode, minSizeScale, positionedImageSlots, TEXT_INSET, wrapRunLines, type TextMeasurer } from "../layout/measure";
 import { fetchAssetBlobs, getAssetStore, type AssetLevel, type AssetStore } from "../persist/assets";
 import { THEMES, darken, defaultGridPattern, gridInk, lighten, paperColor, readableOn, type GridPattern, type RenderTheme, type ThemeName } from "./theme";
 import { connectorRibbon, taperWidthsForDepth } from "../layout/connectorRibbon";
@@ -56,7 +57,8 @@ export function diagramPages(placed: readonly { x: number; y: number; w: number;
 }
 
 export interface DropIndicator {
-  mode: "child" | "before" | "after" | "floating" | "none";
+  /** "orbit": the dragged child will gravitate on `nodeId`, its parent. */
+  mode: "child" | "before" | "after" | "floating" | "orbit" | "none";
   nodeId: string;
 }
 
@@ -235,6 +237,25 @@ function buildPlacedGrid(placed: Placed[]): PlacedGrid | null {
  * why they must not differ. The weights below are the only thing that may.
  */
 const RING_PAD = 3;
+/**
+ * The width-resize handle on each side of a selected topic, in world units:
+ * 9 normally, smaller on a small topic (text scaled down) so the pair never
+ * covers the box it belongs to.
+ */
+/**
+ * How much of a topic's fixed chrome (default corner radius, outline, accent
+ * strip, selection and hover rings) it keeps: all of it from 14 px text up,
+ * proportionally less below, so a topic scaled down to tiny text looks like
+ * the same topic made small instead of a thick frame around a dot. Canvases
+ * keep theirs.
+ */
+function chromeScale(n: MindNode): number {
+  return n.style.freeform ? 1 : minSizeScale(n.style.fontSize ?? 14);
+}
+
+function sideHandleSize(p: { w: number; h: number }): number {
+  return Math.max(2, Math.min(9, p.h * 0.5, p.w * 0.15));
+}
 /** V3 topic shadow, in world units: blur (canvas shadowBlur semantics,
  *  sigma = blur / 2), how far it reaches past the box (~3 sigma) and how far
  *  it drops. They scale with the zoom like the boxes do. */
@@ -751,6 +772,22 @@ export class Renderer {
       }
     }
     if (closedNotes > 0) trace.mark("render", "render:chart-notes", { closed: closedNotes, open: openNote ? 1 : 0 });
+    // Gravitating topics lie ON their parent's box: painted (and hit) after
+    // everything else, deeper ones last, so they always stay on top.
+    if (out.some((p) => p.node.style.orbit)) {
+      const depth = (n: MindNode): number => {
+        let d = 0;
+        for (let cur: MindNode | undefined = n; cur?.style.orbit && cur.parentId && d < 4096; cur = sheet.nodes[cur.parentId]) d++;
+        return d;
+      };
+      const lift = new Map<Placed, number>();
+      for (const p of out) if (p.node.style.orbit && isOrbit(sheet, p.node)) lift.set(p, depth(p.node));
+      if (lift.size > 0) {
+        const keep = out.filter((p) => !lift.has(p));
+        const top = out.filter((p) => lift.has(p)).sort((a, b) => lift.get(a)! - lift.get(b)!);
+        return [...keep, ...top];
+      }
+    }
     return out;
   }
 
@@ -1236,6 +1273,7 @@ export class Renderer {
     if (shadowsOn) {
       const tSh = prof ? performance.now() : 0;
       for (const p of visiblePlaced) {
+        if (p.node.style.orbit && isOrbit(state.sheet, p.node)) continue; // painted with the topic, over its parent
         const sh = this.spriteShadowOf(p, state.sheet, flags);
         if (sh === null) continue;
         const alpha = (p.node.style.opacity ?? 1) * (state.tween?.get(p.node.id)?.alpha ?? 1);
@@ -1311,7 +1349,7 @@ export class Renderer {
       for (const p of placed) {
         if (!p.node.parentId) continue;
         const parent = byId.get(p.node.parentId);
-        if (!parent || parent.node.style.freeform) continue;
+        if (!parent || parent.node.style.freeform || (p.node.style.orbit && isOrbit(state.sheet, p.node))) continue;
         links++;
         if (!linkVisible(parent, p)) continue;
         linksDrawn++;
@@ -1410,7 +1448,7 @@ export class Renderer {
       for (const p of placed) {
         if (!p.node.parentId) continue;
         const parent = byId.get(p.node.parentId);
-        if (!parent || parent.node.style.freeform) continue;
+        if (!parent || parent.node.style.freeform || (p.node.style.orbit && isOrbit(state.sheet, p.node))) continue;
         links++;
         if (!linkVisible(parent, p)) continue;
         linksDrawn++;
@@ -1493,6 +1531,11 @@ export class Renderer {
       ) {
         if (prof) prof.nodesSkippedTiny++;
         continue;
+      }
+      if (shadowsOn && p.node.style.orbit && isOrbit(state.sheet, p.node)) {
+        const sh = this.spriteShadowOf(p, state.sheet, flags);
+        const alpha = (p.node.style.opacity ?? 1) * (state.tween?.get(p.node.id)?.alpha ?? 1);
+        if (sh !== null && alpha > 0.01) this.drawShadowSprite(ctx, theme.shadow, p, sh, alpha);
       }
       if (prof) {
         const tNode = performance.now();
@@ -1875,7 +1918,7 @@ export class Renderer {
     depth: number
   ): void {
     const { sx, sy, cp1x, cp1y, cp2x, cp2y, ex, ey, vertical } = this.connectorEndpoints(parent, child, structure, orientation);
-    const { forward: f, backward: b } = connectorRibbon(sx, sy, cp1x, cp1y, cp2x, cp2y, ex, ey, depth, vertical);
+    const { forward: f, backward: b } = connectorRibbon(sx, sy, cp1x, cp1y, cp2x, cp2y, ex, ey, depth, vertical, chromeScale(parent.node), chromeScale(child.node));
     path.moveTo(f.x0, f.y0);
     path.bezierCurveTo(f.cp1x, f.cp1y, f.cp2x, f.cp2y, f.x1, f.y1);
     path.lineTo(b.x0, b.y0);
@@ -1950,7 +1993,7 @@ export class Renderer {
     const ctx = this.ctx;
     const { sx, sy, cp1x, cp1y, cp2x, cp2y, ex, ey, vertical } = this.connectorEndpoints(parent, child, structure, orientation);
     if (!lodBare && taperDepth > 0 && taperWidthsForDepth(taperDepth)[0] * scale >= 0.75) {
-      const { forward: f, backward: b } = connectorRibbon(sx, sy, cp1x, cp1y, cp2x, cp2y, ex, ey, taperDepth, vertical);
+      const { forward: f, backward: b } = connectorRibbon(sx, sy, cp1x, cp1y, cp2x, cp2y, ex, ey, taperDepth, vertical, chromeScale(parent.node), chromeScale(child.node));
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.moveTo(f.x0, f.y0);
@@ -2127,23 +2170,24 @@ export class Renderer {
   private resolveBorder(theme: RenderTheme, n: MindNode, sheet: Sheet): ResolvedBorder | null {
     const { stroke, borderWidth, borderStyle } = n.style;
     if (borderStyle === "none" || stroke === "transparent") return null;
+    const k = chromeScale(n);
     // Diagram mode (and items inside a freeform topic): draw.io's dark
     // outline, not the branch colour.
     if ((sheet.structure.structureType === "diagram" || this.inDiagramLook(sheet, n)) && (stroke === undefined || stroke === BRANCH_STROKE)
       && !!n.style.shape && n.style.shape !== "none" && !n.style.freeform && !isBarePicture(n)) {
-      const width = Math.max(borderStyle === "double" ? 3 : 0.5, borderWidth ?? 1.5);
+      const width = Math.max(borderStyle === "double" ? 3 : 0.5, borderWidth ?? 1.5) * k;
       return { color: theme.text, width, ...borderDash(borderStyle, width), double: borderStyle === "double" };
     }
     if (stroke === undefined && borderWidth === undefined && borderStyle === undefined) {
       // A text-only topic (or an image item inside a freeform canvas with no explicit shape) has no box for the hairline to trace.
       const freeformImageOnly = !n.style.shape && !n.style.fill && !n.style.code && !!(n.style.image || n.style.imageBottom || n.style.imageLeft || n.style.imageRight) && !!freeformOwner(sheet, n.id);
       if (theme.nodeBorder === "transparent" || (n.style.shape === "none" && !n.style.code) || freeformImageOnly || isBarePicture(n)) return null;
-      return { color: theme.nodeBorder, width: 1, dash: [], cap: "butt", double: false };
+      return { color: theme.nodeBorder, width: k, dash: [], cap: "butt", double: false };
     }
     const color = stroke === undefined || stroke === BRANCH_STROKE ? this.branchColor(theme, n, sheet) : stroke;
     // A double line is two strokes and the gap between them: under 3 units
     // the three thirds blur into one line, so it never goes thinner.
-    const width = Math.max(borderStyle === "double" ? 3 : 0.5, borderWidth ?? DEFAULT_NODE_BORDER_WIDTH);
+    const width = Math.max(borderStyle === "double" ? 3 : 0.5, borderWidth ?? DEFAULT_NODE_BORDER_WIDTH) * k;
     return { color, width, ...borderDash(borderStyle, width), double: borderStyle === "double" };
   }
 
@@ -2245,10 +2289,11 @@ export class Renderer {
     }
   }
 
-  private strokeRing(ctx: CanvasRenderingContext2D, p: { x: number; y: number; w: number; h: number }, lineWidth: number): void {
-    ctx.lineWidth = lineWidth;
+  private strokeRing(ctx: CanvasRenderingContext2D, p: { x: number; y: number; w: number; h: number }, lineWidth: number, k = 1): void {
+    ctx.lineWidth = lineWidth * k;
     this.setDash(ctx, []);
-    ctx.strokeRect(p.x - RING_PAD, p.y - RING_PAD, p.w + RING_PAD * 2, p.h + RING_PAD * 2);
+    const pad = RING_PAD * k;
+    ctx.strokeRect(p.x - pad, p.y - pad, p.w + pad * 2, p.h + pad * 2);
   }
 
   /** Built once per stroke: strokes are immutable and canvas-local, so neither
@@ -2394,19 +2439,21 @@ export class Renderer {
     shape: string,
     radius: number,
     color: string,
-    baseAlpha: number
+    baseAlpha: number,
+    k = 1
   ): void {
     const ringShape = shape === "none" ? "rounded" : shape;
-    const baseRadius = shape === "none" ? 10 : radius;
+    const baseRadius = shape === "none" ? 10 * k : radius;
     this.setDash(ctx, []);
     ctx.strokeStyle = color;
     ctx.globalAlpha = baseAlpha * 0.22;
-    ctx.lineWidth = 6;
-    this.traceShape(ctx, { ...p, x: p.x - 3, y: p.y - 3, w: p.w + 6, h: p.h + 6 }, ringShape, baseRadius + 3);
+    ctx.lineWidth = 6 * k;
+    const o = 3 * k, i = 1.5 * k;
+    this.traceShape(ctx, { ...p, x: p.x - o, y: p.y - o, w: p.w + o * 2, h: p.h + o * 2 }, ringShape, baseRadius + o);
     ctx.stroke();
     ctx.globalAlpha = baseAlpha;
-    ctx.lineWidth = 2;
-    this.traceShape(ctx, { ...p, x: p.x - 1.5, y: p.y - 1.5, w: p.w + 3, h: p.h + 3 }, ringShape, baseRadius + 1.5);
+    ctx.lineWidth = 2 * k;
+    this.traceShape(ctx, { ...p, x: p.x - i, y: p.y - i, w: p.w + i * 2, h: p.h + i * 2 }, ringShape, baseRadius + i);
     ctx.stroke();
   }
 
@@ -2458,7 +2505,7 @@ export class Renderer {
     const isCode = !!n.style.code;
     const isTopic = !n.style.freeform && !freeformOwner(state.sheet, n.id);
     const boxShape = isCode ? "rounded" : isBarePicture(n) ? "none" : n.style.shape ?? "rounded";
-    let boxRadius = isCode ? 8 : n.style.cornerRadius ?? 10;
+    let boxRadius = isCode ? 8 : n.style.cornerRadius ?? 10 * chromeScale(n);
     if (flags.rootPolish && n.type === "central" && boxShape !== "none" && !isCode) boxRadius += 4;
     const tweenAlpha = state.tween?.get(n.id)?.alpha ?? 1;
     const opacity = (n.style.opacity ?? 1) * tweenAlpha;
@@ -2488,25 +2535,26 @@ export class Renderer {
 
     if (selected) {
       if (flags.softSelect && isTopic) {
-        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity);
+        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity, chromeScale(n));
       } else {
         ctx.strokeStyle = theme.selection;
-        this.strokeRing(ctx, p, RING_W_SELECTED);
+        this.strokeRing(ctx, p, RING_W_SELECTED, chromeScale(n));
       }
 
-      const hs = 9;
+      const hs = sideHandleSize(p);
+      const hw = hs / 9; // line widths follow a shrunk handle
       const hy = p.y + p.h / 2 - hs / 2;
       // A free-transform canvas item has its own 8 handles at these same
       // midpoints: no second, differently sized pair on top of them.
       const ownHandles = !!freeformOwner(state.sheet, n.id) && !n.style.chartNote && isFreeTransform(state.sheet, n);
       for (const hx of ownHandles ? [] : [p.x - hs / 2, p.x + p.w - hs / 2]) {
         ctx.beginPath();
-        this.roundRect(ctx, hx, hy, hs, hs, 2);
+        this.roundRect(ctx, hx, hy, hs, hs, 2 * hw);
         ctx.strokeStyle = theme.background;
-        ctx.lineWidth = 3.2;
+        ctx.lineWidth = 3.2 * hw;
         ctx.stroke();
         ctx.strokeStyle = theme.selection;
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.6 * hw;
         ctx.stroke();
       }
 
@@ -2615,10 +2663,10 @@ export class Renderer {
 
     if (!selected && state.marqueeSel?.has(n.id)) {
       if (flags.softSelect && isTopic) {
-        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity);
+        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity, chromeScale(n));
       } else {
         ctx.strokeStyle = theme.selection;
-        this.strokeRing(ctx, p, RING_W_SELECTED);
+        this.strokeRing(ctx, p, RING_W_SELECTED, chromeScale(n));
       }
     }
 
@@ -2643,7 +2691,7 @@ export class Renderer {
     if (state.hoverId === n.id && !selected && !(flags.softSelect && isTopic)) {
       ctx.strokeStyle = theme.selection;
       ctx.globalAlpha = opacity * 0.55;
-      this.strokeRing(ctx, p, RING_W_HOVER);
+      this.strokeRing(ctx, p, RING_W_HOVER, chromeScale(n));
       ctx.globalAlpha = opacity;
     }
 
@@ -2693,7 +2741,7 @@ export class Renderer {
     const depth = this.depthOf(n, state.sheet);
     const isTopic = !n.style.freeform && !freeformOwner(state.sheet, n.id);
     const boxShape = isCode ? "rounded" : isBarePicture(n) ? "none" : n.style.shape ?? "rounded";
-    let boxRadius = isCode ? 8 : n.style.cornerRadius ?? 10;
+    let boxRadius = isCode ? 8 : n.style.cornerRadius ?? 10 * chromeScale(n);
     const rootPolishActive = flags.rootPolish && n.type === "central" && boxShape !== "none" && !isCode;
     if (rootPolishActive) boxRadius += 4;
 
@@ -2800,7 +2848,8 @@ export class Renderer {
       // bar in a dark branch colour on the right of every left-side topic
       // looked exactly like a hard shadow cast sideways. It sits inside the
       // topic's padding (subtopics: 7) so the text keeps its original place.
-      const inset = 2, barW = 3, vPad = Math.min(6, p.h * 0.25);
+      const ck = chromeScale(n);
+      const inset = 2 * ck, barW = 3 * ck, vPad = Math.min(6 * ck, p.h * 0.25);
       const stripX = onRight ? p.x + inset : p.x + p.w - inset - barW;
       ctx.fillStyle = this.branchColor(theme, n, state.sheet);
       ctx.beginPath();
@@ -2868,10 +2917,10 @@ export class Renderer {
     if (drawOverlays) {
       if (selected) {
       if (flags.softSelect && isTopic) {
-        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity);
+        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity, chromeScale(n));
       } else {
         ctx.strokeStyle = theme.selection;
-        this.strokeRing(ctx, p, RING_W_SELECTED);
+        this.strokeRing(ctx, p, RING_W_SELECTED, chromeScale(n));
       }
 
       // Xmind-style resize handles on BOTH edges (hidden while editing — the
@@ -2880,7 +2929,8 @@ export class Renderer {
       // (a filled square reads as a purple blob on the node); a white
       // under-stroke keeps them visible on dark/same-colored fills (e.g. the
       // indigo central topic) without adding a fill.
-      const hs = 9;
+      const hs = sideHandleSize(p);
+      const hw = hs / 9; // line widths follow a shrunk handle
       const hy = p.y + p.h / 2 - hs / 2;
       // A free-transform canvas item has its own 8 handles at these same
       // midpoints: no second, differently sized pair on top of them.
@@ -2889,12 +2939,12 @@ export class Renderer {
         // roundRect only appends: without a fresh path the box's own outline
         // is still in it, and the pill fill below repainted the whole chart.
         ctx.beginPath();
-        this.roundRect(ctx, hx, hy, hs, hs, 2);
+        this.roundRect(ctx, hx, hy, hs, hs, 2 * hw);
         ctx.strokeStyle = theme.background;
-        ctx.lineWidth = 3.2;
+        ctx.lineWidth = 3.2 * hw;
         ctx.stroke();
         ctx.strokeStyle = theme.selection;
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.6 * hw;
         ctx.stroke();
       }
       // An item of a canvas also resizes from its corners (width AND height).
@@ -3018,10 +3068,10 @@ export class Renderer {
     // really selected until the release).
     if (!selected && state.marqueeSel?.has(n.id)) {
       if (flags.softSelect && isTopic) {
-        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity);
+        this.strokeSoftRing(ctx, p, boxShape, boxRadius, theme.selection, opacity, chromeScale(n));
       } else {
         ctx.strokeStyle = theme.selection;
-        this.strokeRing(ctx, p, RING_W_SELECTED);
+        this.strokeRing(ctx, p, RING_W_SELECTED, chromeScale(n));
       }
     }
     // Image selection ring: the image is selected (not the node) — outline
@@ -3049,7 +3099,7 @@ export class Renderer {
     if (state.hoverId === n.id && !selected && !(flags.softSelect && isTopic)) {
       ctx.strokeStyle = theme.selection;
       ctx.globalAlpha = opacity * 0.55;
-      this.strokeRing(ctx, p, RING_W_HOVER);
+      this.strokeRing(ctx, p, RING_W_HOVER, chromeScale(n));
       ctx.globalAlpha = opacity;
     }
     }
@@ -5341,6 +5391,11 @@ export class Renderer {
     ctx.setLineDash([]);
     if (mode === "child") {
       ctx.strokeRect(target.x - 3, target.y - 3, target.w + 6, target.h + 6);
+    } else if (mode === "orbit") {
+      // The parent the dragged topic will gravitate on: a dashed frame.
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(target.x - 3, target.y - 3, target.w + 6, target.h + 6);
+      ctx.setLineDash([]);
     } else if (mode === "before" || mode === "after") {
       const y = mode === "before" ? target.y : target.y + target.h;
       ctx.fillRect(target.x - 4, y - 2, target.w + 8, 4);
@@ -5623,7 +5678,6 @@ export class Renderer {
   }
 
   hitTestResize(state: RenderState, worldX: number, worldY: number): { id: string; side: "left" | "right" } | null {
-    const hs = 12; // grab box slightly larger than the drawn 9px handle
     // Placed once, for the same reason as hitTestImageResize above.
     const placed = this.placedById(state);
     for (const id of state.selection) {
@@ -5631,6 +5685,7 @@ export class Renderer {
       const p = placed.get(id);
       const rect = p ? { x: p.x, y: p.y, w: p.w, h: p.h } : null;
       if (!rect) continue;
+      const hs = sideHandleSize(rect) * (12 / 9); // grab box slightly larger than the drawn handle
       const hy = rect.y + rect.h / 2 - hs / 2;
       for (const side of ["left", "right"] as const) {
         const hx = (side === "left" ? rect.x : rect.x + rect.w) - hs / 2;
@@ -5798,7 +5853,7 @@ export class Renderer {
     for (const p of all) {
       if (p.node.parentId) {
         const parent = byId.get(p.node.parentId);
-        if (parent && !parent.node.style.freeform)
+        if (parent && !parent.node.style.freeform && !(p.node.style.orbit && isOrbit(state.sheet, p.node)))
           this.drawConnector(
             parent,
             p,

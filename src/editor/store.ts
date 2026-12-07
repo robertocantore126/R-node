@@ -1,4 +1,5 @@
-import { freeformOwner, endpointFreeformOwner, isDiagramPage, freeformOffset, freeformContentBounds, FREEFORM_HEADER, FREEFORM_PADDING, FREEFORM_SHAPE_SIZES, isBarePicture, isFreeTransform, FREE_TRANSFORM_MIN_FONT, type FreeformShape } from "../core/freeform";
+import { canOrbit, clampOrbit } from "../core/orbit";
+import { freeformOwner, endpointFreeformOwner, isDiagramPage, freeformOffset, freeformContentBounds, FREEFORM_HEADER, FREEFORM_PADDING, FREEFORM_SHAPE_SIZES, isBarePicture, isFreeTransform, isTopicFreeTransform, freeTransformStyle, type FreeformShape } from "../core/freeform";
 import { looksLikeDrawio, parseDrawio, type DrawioDiagram } from "../core/drawio";
 import { diagramPrompt } from "../core/diagramPrompt";
 import { chartNoteIds, chartNoteRoot, chartSlotNote, freeformNote } from "../core/chartNotes";
@@ -39,7 +40,7 @@ import { aiExpandClipText } from "./aiTreePrompts";
 import { isEmptyRuns, nodeRuns, normalizeRuns, plainToRuns, runsEqual, runsToPlain, trimRuns } from "../core/text";
 import { imageResolver, applyLayout, layoutSheet, LEVEL_GAP, LEVEL_GAP_ROOT, SIBLING_GAP, SIBLING_GAP_ROOT } from "../layout/mindmap";
 import { groupBoxes, type Box } from "../layout/groups";
-import { CHART_COLS, CHART_MAX_SIDE, CHART_ROWS, createCanvasTextMeasurer, fixedBoxWidthFor, galleryExtent, isFixedShapeBox, measureNode, MAX_IMAGE_W, MIN_TOPIC_W, type TextMeasurer } from "../layout/measure";
+import { CHART_COLS, CHART_MAX_SIDE, CHART_ROWS, createCanvasTextMeasurer, fixedBoxWidthFor, galleryExtent, isFixedShapeBox, measureNode, MAX_IMAGE_W, MIN_TOPIC_W, minTopicWidth, type TextMeasurer } from "../layout/measure";
 import { centerOn, fitBounds, panBy, screenToWorld, zoomAt, type Camera } from "../render/viewport";
 import { asGridPattern, asThemeName, isThemeDependentColor, THEME_ORDER, THEMES, type GridPattern, type ThemeName } from "../render/theme";
 import type { DropIndicator } from "../render/renderer";
@@ -4428,12 +4429,22 @@ export class EditorStore {
   }
 
   /** Resolve a drop of `draggedId` over `targetId`/empty space. */
-  dropAt(draggedId: string, targetId: string | null, mode: "child" | "before" | "after" | "floating", worldX: number, worldY: number): void {
+  dropAt(draggedId: string, targetId: string | null, mode: "child" | "before" | "after" | "floating" | "orbit", worldX: number, worldY: number): void {
     const node = this.model.node(draggedId);
     if (!node || draggedId === targetId) {
       this.setDrop(null);
       return;
     }
+    if (mode === "orbit") {
+      this.dropIntoOrbit(draggedId, worldX, worldY);
+      return;
+    }
+    // A gravitating topic dropped anywhere else takes a slot again: the same
+    // undo step clears its orbit.
+    const unOrbit = node.style.orbit
+      ? makeOp<Op & { type: "setStyle" }>("setStyle", { id: draggedId, style: (({ orbit: _o, ...rest }) => rest)(node.style), prev: node.style })
+      : null;
+    const exec = (ops: Op[]): void => this.execOps(unOrbit ? [unOrbit, ...ops] : ops);
     if (targetId && this.model.node(targetId)?.style.freeform && mode === "child") {
       this.moveIntoFreeform(draggedId, targetId, worldX, worldY);
       this.setDrop(null);
@@ -4454,7 +4465,7 @@ export class EditorStore {
           toIndex: target.childrenIds.length,
         })];
         ops.push(...this.releaseManualSubtree(node));
-        this.execOps(ops);
+        exec(ops);
       } else if (mode === "before" || mode === "after") {
         if (!target.parentId) {
           this.setDrop(null);
@@ -4489,7 +4500,7 @@ export class EditorStore {
         // is deliberate and pinned by a test.
         const deeperThanMain = target.parentId !== this.sheet.rootNodeId;
         if (node.parentId !== target.parentId || deeperThanMain) ops.push(...this.releaseManualSubtree(node));
-        this.execOps(ops);
+        exec(ops);
       }
     } else if (mode === "floating") {
       // allow floating drops generally; respect sheet setting if manual positioning disabled
@@ -4510,7 +4521,7 @@ export class EditorStore {
       if (this.sheet.structure.structureType === "diagram") {
         // draw.io: any shape goes exactly where it is dropped and keeps its
         // parent (and its arrow); its own subtree follows it.
-        this.execOps([
+        exec([
           makeOp<Op & { type: "setPosition" }>("setPosition", { id: draggedId, x: worldX, y: worldY, manual: true, prev: node.position }),
           ...adoptFloating(),
         ]);
@@ -4560,9 +4571,9 @@ export class EditorStore {
           }));
         }
         ops.push(...adoptFloating());
-        this.execOps(ops);
+        exec(ops);
       } else {
-        this.execOps([
+        exec([
           makeOp<Op & { type: "setPosition" }>("setPosition", {
             id: draggedId,
             x: worldX,
@@ -4576,6 +4587,58 @@ export class EditorStore {
     }
     this.setDrop(null);
     this.select(draggedId);
+  }
+
+  /** Whether `id` may gravitate on its parent's box (see core/orbit.ts). */
+  canOrbit(id: string): boolean {
+    return canOrbit(this.sheet, id);
+  }
+
+  /** Where a gravitating `id` would sit with its top-left at a world point: an offset from its parent, clamped. */
+  private orbitOffset(id: string, worldX: number, worldY: number): { x: number; y: number } | null {
+    const node = this.model.node(id);
+    const parent = node?.parentId ? this.model.node(node.parentId) : undefined;
+    if (!node || !parent) return null;
+    const resolve = imageResolver(this.sheet);
+    return clampOrbit(
+      { x: worldX - parent.position.x, y: worldY - parent.position.y },
+      measureNode(parent, this.measurer, resolve),
+      measureNode(node, this.measurer, resolve),
+    );
+  }
+
+  /**
+   * Live preview while a child is held over its own parent (or a gravitating
+   * one is carried about): it sits where it would land, clamped to the 2/3
+   * rule. Transient, like setNodeDragDraft; commitNodeDrag puts it back first.
+   */
+  setOrbitDraft(id: string, worldX: number, worldY: number): void {
+    const node = this.model.node(id);
+    const off = this.orbitOffset(id, worldX, worldY);
+    if (!node || !off) return;
+    node.style = { ...node.style, orbit: off };
+    // A pinned topic would keep its pin: applyLayout never moves manual ones.
+    if (node.position.manual) node.position = { ...node.position, manual: false };
+    applyLayout(this.sheet, false, this.measurer);
+    this.notify();
+  }
+
+  /** The drop half: one undo step sets the orbit and drops any pin the topic had. */
+  private dropIntoOrbit(id: string, worldX: number, worldY: number): void {
+    const node = this.model.node(id);
+    const off = node && canOrbit(this.sheet, id) ? this.orbitOffset(id, worldX, worldY) : null;
+    if (!node || !off) {
+      this.setDrop(null);
+      return;
+    }
+    const ops: Op[] = [];
+    if (node.style.orbit?.x !== off.x || node.style.orbit?.y !== off.y) {
+      ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style: { ...node.style, orbit: off }, prev: node.style }));
+    }
+    ops.push(...this.releaseManualSubtree(node));
+    this.execOps(ops);
+    this.setDrop(null);
+    this.select(id);
   }
 
   /**
@@ -4739,6 +4802,9 @@ export class EditorStore {
         }
       }
     }
+    // Leaving an orbit preview for a free drag: the topic is no longer on its parent.
+    const d0 = this.nodeDragState;
+    if (d0?.nodeId === nodeId && node.style.orbit !== d0.origStyle.orbit) node.style = { ...node.style, orbit: d0.origStyle.orbit };
     node.position = { ...node.position, x: worldX, y: worldY, manual: true };
     applyLayout(this.sheet, false, this.measurer);
     this.notify();
@@ -4768,7 +4834,7 @@ export class EditorStore {
    * release glitch) and (b) let a late reflow fire while the user has
    * already moved on — e.g. clicking another node that then visibly shifts.
    */
-  commitNodeDrag(draggedId: string, targetId: string | null, mode: "child" | "before" | "after" | "floating", worldX: number, worldY: number): void {
+  commitNodeDrag(draggedId: string, targetId: string | null, mode: "child" | "before" | "after" | "floating" | "orbit", worldX: number, worldY: number): void {
     const d = this.nodeDragState;
     this.nodeDragState = null;
     if (d) {
@@ -4799,7 +4865,8 @@ export class EditorStore {
       node.position.x === d.origPos.x &&
       node.position.y === d.origPos.y &&
       node.position.manual === d.origPos.manual &&
-      node.style.freeformPosition === d.origStyle.freeformPosition;
+      node.style.freeformPosition === d.origStyle.freeformPosition &&
+      node.style.orbit === d.origStyle.orbit;
     if (untouched) return;
     node.position = { ...d.origPos };
     node.style = { ...d.origStyle };
@@ -5032,41 +5099,11 @@ export class EditorStore {
       return;
     }
     if (freeTransform && isFreeTransform(this.sheet, { ...n, style: r.style })) {
-      // Photoshop-style free transform (Ctrl+drag). The new box is a scale per
-      // axis (fx, fy). Its even part goes into the font size — what the
-      // Inspector shows and what later typing uses — and only the uneven part
-      // stays a stretch (textScaleX/Y), so one of the two is always 1 and no
-      // factor caps how far a drag can go.
-      // measureTopic returns a fixed box (width AND height set: a diagram
-      // shape) as is, but multiplies any other box by textScaleX/Y: a fixed box
-      // stores its STRETCHED size, everything else its unstretched one.
-      const fixedBox = !!r.style.width && !!r.style.height;
+      // Photoshop-style free transform (Ctrl+drag): see freeTransformStyle.
       const { fx, fy } = computeScale();
-      const baseFont = r.style.fontSize ?? 14;
-      const tx = (r.style.textScaleX ?? 1) * fx, ty = (r.style.textScaleY ?? 1) * fy;
-      // Below the smallest glyph the even part stays a squash instead.
-      const fontSize = Math.max(FREE_TRANSFORM_MIN_FONT, Math.round(baseFont * Math.min(tx, ty) * 10) / 10);
-      const u = fontSize / baseFont; // the even scale actually applied, from the start
-      const stretch = (t: number): number | undefined => {
-        const v = Math.round((t / u) * 1000) / 1000;
-        return Math.abs(v - 1) < 0.005 ? undefined : v;
-      };
-      const nextStyle: Style = {
-        ...r.style,
-        fontSize: u === 1 ? r.style.fontSize : fontSize,
-        padding: u === 1 ? r.style.padding : Math.round((r.style.padding ?? 10) * u * 10) / 10,
-        textScaleX: stretch(tx),
-        textScaleY: stretch(ty),
-        ...(fixedBox
-          ? { width: Math.max(16, Math.round(r.w * fx)), height: Math.max(16, Math.round(r.h * fy)) }
-          : {
-              ...(r.style.width !== undefined ? { width: Math.max(16, Math.round(r.style.width * u)) } : {}),
-              ...(r.style.height !== undefined ? { height: Math.max(16, Math.round(r.style.height * u)) } : {}),
-            }),
-      };
-      if (u !== 1 && r.runs?.some((run) => run.fontSize !== undefined)) {
-        n.titleRuns = r.runs.map((run) => (run.fontSize === undefined ? { ...run } : { ...run, fontSize: Math.max(FREE_TRANSFORM_MIN_FONT, Math.round(run.fontSize * u * 10) / 10) }));
-      } else n.titleRuns = r.runs;
+      const ft = freeTransformStyle(r.style, r.runs, r.w, r.h, fx, fy);
+      const nextStyle = ft.style;
+      n.titleRuns = ft.runs;
       n.style = nextStyle;
       const measured = measureNode(n, this.measurer, imageResolver(this.sheet));
       n.style = {
@@ -6837,6 +6874,114 @@ export class EditorStore {
     this.notify();
   }
 
+  /**
+   * Free transform of mind-map topics (Ctrl+drag on an edge or corner of a
+   * selected topic): the same Photoshop-style scale as a canvas item's, but
+   * the layout keeps placing the topics. The grabbed topic sets the scale;
+   * every other selected topic that can transform takes the SAME factor from
+   * its own start, so their size relations survive. Only a floating or
+   * hand-placed topic keeps the edge opposite the handle still. A live
+   * draft, one undo step on release.
+   */
+  private topicTransform: {
+    corner: "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e";
+    /** The grabbed topic first; its box turns the drag into a scale. */
+    items: { id: string; style: Style; runs?: TextRun[]; w: number; h: number; pos: Position }[];
+  } | null = null;
+
+  canTopicTransform(id: string): boolean {
+    const n = this.model.node(id);
+    return !!n && !isDiagramPage(this.sheet, id) && isTopicFreeTransform(this.sheet, n);
+  }
+
+  beginTopicTransform(id: string, corner: "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e"): void {
+    if (!this.canTopicTransform(id)) return;
+    const ids = [id, ...this.getSnapshot().selection.filter((other) => other !== id && this.canTopicTransform(other))];
+    const items = ids.map((tid) => {
+      const n = this.model.requireNode(tid);
+      const m = measureNode(n, this.measurer, imageResolver(this.sheet));
+      const runs = n.titleRuns ? n.titleRuns.map((run) => ({ ...run })) : undefined;
+      return { id: tid, style: n.style, runs, w: m.w, h: m.h, pos: { ...n.position } };
+    });
+    this.topicTransform = { corner, items };
+  }
+
+  setTopicTransformDraft(dx: number, dy: number, keepRatio = false): void {
+    const t = this.topicTransform;
+    const a = t?.items[0];
+    if (!t || !a || a.w <= 0 || a.h <= 0) return;
+    const west = t.corner === "nw" || t.corner === "sw" || t.corner === "w";
+    const east = t.corner === "ne" || t.corner === "se" || t.corner === "e";
+    const north = t.corner === "nw" || t.corner === "ne" || t.corner === "n";
+    const south = t.corner === "sw" || t.corner === "se" || t.corner === "s";
+    const isEdge = t.corner === "n" || t.corner === "s" || t.corner === "w" || t.corner === "e";
+    const w = west || east ? Math.max(16, a.w + (west ? -dx : dx)) : a.w;
+    const h = north || south ? Math.max(16, a.h + (north ? -dy : dy)) : a.h;
+    let fx = w / a.w, fy = h / a.h;
+    if (keepRatio && !isEdge) {
+      const k = (w >= a.w || h >= a.h) ? Math.max(fx, fy) : Math.min(fx, fy);
+      fx = k; fy = k;
+    }
+    for (const r of t.items) {
+      const n = this.model.node(r.id);
+      if (!n || r.w <= 0 || r.h <= 0) continue;
+      const ft = freeTransformStyle(r.style, r.runs, r.w, r.h, fx, fy);
+      n.style = ft.style;
+      n.titleRuns = ft.runs;
+      if (n.type === "floating" || r.pos.manual) {
+        // Placed by hand: the edge opposite the handle stays where it was.
+        const m = measureNode(n, this.measurer, imageResolver(this.sheet));
+        n.position = { ...r.pos, x: Math.round(r.pos.x + (west ? r.w - m.w : 0)), y: Math.round(r.pos.y + (north ? r.h - m.h : 0)) };
+      }
+    }
+    this.scheduleLayout(false);
+    this.notify();
+  }
+
+  commitTopicTransform(): void {
+    const t = this.topicTransform;
+    this.topicTransform = null;
+    if (!t) return;
+    const ops: Op[] = [];
+    for (const r of t.items) {
+      const n = this.model.node(r.id);
+      if (!n) continue;
+      const style = n.style;
+      const runs = n.titleRuns;
+      const pos = n.position;
+      n.style = r.style;
+      n.titleRuns = r.runs;
+      n.position = { ...r.pos };
+      if (JSON.stringify(style) !== JSON.stringify(r.style)) ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id: r.id, style, prev: r.style }));
+      if (JSON.stringify(runs) !== JSON.stringify(r.runs)) ops.push(makeOp<Op & { type: "setTitle" }>("setTitle", { id: r.id, title: n.title, prev: n.title, titleRuns: runs, prevRuns: r.runs }));
+      if ((n.type === "floating" || r.pos.manual) && (pos.x !== r.pos.x || pos.y !== r.pos.y)) {
+        ops.push(makeOp<Op & { type: "setPosition" }>("setPosition", { id: r.id, x: pos.x, y: pos.y, manual: !!r.pos.manual, prev: r.pos }));
+      }
+    }
+    if (ops.length === 0) {
+      applyLayout(this.sheet, false, this.measurer);
+      this.notify();
+      return;
+    }
+    this.execOps(ops);
+    this.settleLayoutNow();
+  }
+
+  cancelTopicTransform(): void {
+    const t = this.topicTransform;
+    this.topicTransform = null;
+    if (!t) return;
+    for (const r of t.items) {
+      const n = this.model.node(r.id);
+      if (!n) continue;
+      n.style = r.style;
+      n.titleRuns = r.runs;
+      n.position = { ...r.pos };
+    }
+    applyLayout(this.sheet, false, this.measurer);
+    this.notify();
+  }
+
   /** A resize drag started on this node: capture the pre-drag style + position. */
   beginResize(nodeId: string): void {
     const node = this.model.node(nodeId);
@@ -6854,7 +6999,7 @@ export class EditorStore {
   setResizeDraft(nodeId: string, width: number, opts?: { anchorRight?: boolean; x?: number; height?: number }): void {
     const node = this.model.node(nodeId);
     if (!node) return;
-    const min = node.style.freeform ? this.freeformMinimumSize(nodeId) : { w: MIN_TOPIC_W, h: 0 };
+    const min = node.style.freeform ? this.freeformMinimumSize(nodeId) : { w: minTopicWidth(node.style), h: 0 };
     const w = Math.max(min.w, Math.round(Math.min(node.style.freeform ? 6000 : 640, width)));
     node.style = { ...node.style, width: w, ...(node.style.freeform && opts?.height !== undefined ? { height: Math.max(min.h, Math.round(Math.min(6000, opts.height))) } : {}) };
     if (opts?.anchorRight && typeof opts.x === "number") {
@@ -6868,7 +7013,7 @@ export class EditorStore {
         const canvas = this.model.requireNode(canvasId);
         const available = parent.position.x + original.x + oldWidth - canvas.position.x - FREEFORM_PADDING;
         if (newWidth > available) {
-          node.style = { ...node.style, width: Math.max(MIN_TOPIC_W, Math.floor(w - (newWidth - available))) };
+          node.style = { ...node.style, width: Math.max(minTopicWidth(node.style), Math.floor(w - (newWidth - available))) };
           newWidth = measureNode(node, this.measurer, imageResolver(this.sheet)).w;
         }
         const local = { ...original, x: original.x + oldWidth - newWidth };

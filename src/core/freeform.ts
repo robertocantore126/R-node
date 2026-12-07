@@ -1,4 +1,4 @@
-import type { MindNode, Sheet, TopicShape } from "./types";
+import type { MindNode, Sheet, Style, TextRun, TopicShape } from "./types";
 import { inkBounds, inkStrokes } from "./ink";
 export const FREEFORM_HEADER = 36;
 export const FREEFORM_PADDING = 16;
@@ -101,6 +101,58 @@ export function isFreeTransform(sheet: Sheet, node: MindNode): boolean {
   if (s.freeform || s.container || s.chartNote || s.code || !freeformOwner(sheet, node.id)) return false;
   if (s.freeTransform !== undefined) return s.freeTransform;
   return !s.frame && (!s.image || isBarePicture(node));
+}
+
+/**
+ * Whether a mind-map topic (one NOT inside a freeform canvas, whose items use
+ * isFreeTransform) can be free-transformed by Ctrl+dragging its box edges:
+ * the same rules as canvas items. Text topics can; pictures, frames, code,
+ * galleries/charts, notes and canvases cannot; Style.freeTransform overrides.
+ */
+export function isTopicFreeTransform(sheet: Sheet, node: MindNode): boolean {
+  const s = node.style;
+  if (s.freeform || s.container || s.chartNote || s.code || s.gallery || freeformOwner(sheet, node.id)) return false;
+  if (s.freeTransform !== undefined) return s.freeTransform;
+  return !s.frame && !s.image;
+}
+
+/**
+ * Photoshop-style free transform of a box measured w0 x h0 by (fx, fy). The
+ * even part of the scale goes into the font size (and padding, run sizes) -
+ * what the Inspector shows and what later typing uses - and only the uneven
+ * part stays a stretch (textScaleX/Y), so one of the two is always 1 and no
+ * factor caps how far a drag can go. A fixed box (width AND height set: a
+ * diagram shape) stores its STRETCHED size, any other box its unstretched one
+ * (measureTopic multiplies that by textScaleX/Y).
+ */
+export function freeTransformStyle(style: Style, runs: TextRun[] | undefined, w0: number, h0: number, fx: number, fy: number): { style: Style; runs: TextRun[] | undefined } {
+  const fixedBox = !!style.width && !!style.height;
+  const baseFont = style.fontSize ?? 14;
+  const tx = (style.textScaleX ?? 1) * fx, ty = (style.textScaleY ?? 1) * fy;
+  // Below the smallest glyph the even part stays a squash instead.
+  const fontSize = Math.max(FREE_TRANSFORM_MIN_FONT, Math.round(baseFont * Math.min(tx, ty) * 10) / 10);
+  const u = fontSize / baseFont; // the even scale actually applied, from the start
+  const stretch = (t: number): number | undefined => {
+    const v = Math.round((t / u) * 1000) / 1000;
+    return Math.abs(v - 1) < 0.005 ? undefined : v;
+  };
+  const next: Style = {
+    ...style,
+    fontSize: u === 1 ? style.fontSize : fontSize,
+    padding: u === 1 ? style.padding : Math.round((style.padding ?? 10) * u * 10) / 10,
+    textScaleX: stretch(tx),
+    textScaleY: stretch(ty),
+    ...(fixedBox
+      ? { width: Math.max(16, Math.round(w0 * fx)), height: Math.max(16, Math.round(h0 * fy)) }
+      : {
+          ...(style.width !== undefined ? { width: Math.max(16, Math.round(style.width * u)) } : {}),
+          ...(style.height !== undefined ? { height: Math.max(16, Math.round(style.height * u)) } : {}),
+        }),
+  };
+  const nextRuns = u !== 1 && runs?.some((run) => run.fontSize !== undefined)
+    ? runs.map((run) => (run.fontSize === undefined ? { ...run } : { ...run, fontSize: Math.max(FREE_TRANSFORM_MIN_FONT, Math.round(run.fontSize * u * 10) / 10) }))
+    : runs;
+  return { style: next, runs: nextRuns };
 }
 
 /**

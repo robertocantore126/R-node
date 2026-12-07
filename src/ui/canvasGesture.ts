@@ -31,6 +31,8 @@ export type CanvasGesture =
   | { kind: "resize-freeform"; nodeId: string; corner: "nw" | "ne" | "sw" | "se"; startScreenX: number; startScreenY: number }
   /** An item of a canvas resized from a corner or edge handle. */
   | { kind: "resize-item"; nodeId: string; corner: ResizeHandle; startScreenX: number; startScreenY: number }
+  /** A mind-map topic free-transformed (Ctrl+drag) from a corner or edge of its box. */
+  | { kind: "transform-topic"; nodeId: string; corner: ResizeHandle; startScreenX: number; startScreenY: number }
   /** An item of a canvas rotated around its centre. */
   | { kind: "rotate-item"; nodeId: string; centerScreenX: number; centerScreenY: number; startAngle: number }
   | { kind: "resize-image"; nodeId: string; startWorldX: number; startWorldY: number; edgeX: -1 | 0 | 1; edgeY: -1 | 0 | 1; aspect: number; startWidth: number }
@@ -57,7 +59,7 @@ const BACK_TO_IDLE = ["idle"] as const;
 
 /** A gesture only ever starts from idle and only ever ends there. */
 export const CANVAS_GESTURE_TABLE: TransitionTable<CanvasGesture> = {
-  idle: ["pan", "marquee", "node-drag", "group-drag", "boundary-drag", "resize-topic", "resize-freeform", "resize-item", "rotate-item", "resize-image", "move-image", "move-cell", "connect", "rel-bend", "chart-grow", "ink-stroke", "ink-erase"],
+  idle: ["pan", "marquee", "node-drag", "group-drag", "boundary-drag", "resize-topic", "resize-freeform", "resize-item", "transform-topic", "rotate-item", "resize-image", "move-image", "move-cell", "connect", "rel-bend", "chart-grow", "ink-stroke", "ink-erase"],
   pan: BACK_TO_IDLE,
   marquee: BACK_TO_IDLE,
   "node-drag": BACK_TO_IDLE,
@@ -66,6 +68,7 @@ export const CANVAS_GESTURE_TABLE: TransitionTable<CanvasGesture> = {
   "resize-topic": BACK_TO_IDLE,
   "resize-freeform": BACK_TO_IDLE,
   "resize-item": BACK_TO_IDLE,
+  "transform-topic": BACK_TO_IDLE,
   "rotate-item": BACK_TO_IDLE,
   "resize-image": BACK_TO_IDLE,
   "move-image": BACK_TO_IDLE,
@@ -92,5 +95,5 @@ export function gestureHoldsKeyboard(gesture: CanvasGesture): boolean {
 }
 
 export function isResizeGesture(kind: CanvasGesture["kind"]): boolean {
-  return kind === "resize-topic" || kind === "resize-freeform" || kind === "resize-item" || kind === "rotate-item" || kind === "resize-image";
+  return kind === "resize-topic" || kind === "resize-freeform" || kind === "resize-item" || kind === "transform-topic" || kind === "rotate-item" || kind === "resize-image";
 }
