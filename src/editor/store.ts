@@ -1475,7 +1475,10 @@ export class EditorStore {
       this.toast(`"${titleFromDocPath(file)}" contains a different document — saving here would overwrite it`);
       return "refused";
     }
-    this.docFilePaths.set(this.model.doc.documentId, file);
+    const doc = this.model.doc;
+    const previousPath = this.adapter.currentPath;
+    const previousFile = this.docFilePaths.get(doc.documentId);
+    const previousTitle = doc.title;
     // adoptFile reads from the current path FIRST, then switches: the assets
     // are never re-written into the same store before the file exists. Its
     // return value counts the referenced assets that could not be copied
@@ -1494,6 +1497,8 @@ export class EditorStore {
         );
       }
     );
+    // Only now: a failed copy must not leave the map tied to the file.
+    this.docFilePaths.set(doc.documentId, file);
     this.adapter.setRoot(file);
     // The chosen file's name becomes the document's name, so the title in the
     // GUI matches what the user just typed into the save dialog.
@@ -1502,7 +1507,23 @@ export class EditorStore {
     // still carry the never-saved sample, and saving it over the chosen file
     // would corrupt the document on disk. Save as is the one write allowed to
     // create the file.
-    await this.writeActiveDocDesktop(true);
+    try {
+      await this.writeActiveDocDesktop(true);
+    } catch (e) {
+      // The map was not written, so it has no new file. Left pointing at it,
+      // the next Ctrl+S would be a plain save, which refuses to create the
+      // file: no save could succeed, and the picker would never come back.
+      if (previousFile) this.docFilePaths.set(doc.documentId, previousFile);
+      else this.docFilePaths.delete(doc.documentId);
+      // Another map may have been opened meanwhile: its file stays.
+      if (this.adapter.currentPath === file) {
+        this.adapter.setRoot(previousPath);
+        assetStore.setRoot(previousPath);
+      }
+      doc.title = previousTitle;
+      if (this.model.doc === doc) this.upsertEntry(this.activeEntry());
+      throw e;
+    }
     return true;
   }
 
@@ -1569,7 +1590,9 @@ export class EditorStore {
     if (typeof window === "undefined" || !window.__TAURI__) return;
     const base = docFileBaseName(doc.title);
     const target = pathDirname(current) + base + ".rnode";
-    if (target.toLowerCase() === current.toLowerCase()) return;
+    // Exact: "notes" → "Notes" is a rename too. Skipped, the file kept the old
+    // name and gave it back to the map on the next open.
+    if (target === current) return;
     try {
       await window.__TAURI__.core.invoke("rename_document", { from: current, to: target });
       trace.mark("files", "files:rename", { from: current, to: target });
@@ -9156,16 +9179,54 @@ export class EditorStore {
     this.toast(skipped > 0 ? `Document duplicated — ${skipped} image${skipped === 1 ? "" : "s"} missing from the source` : "Document duplicated");
   }
 
+  /** Edits of stored maps still running, by map: the tail of each map's queue. */
+  private parkedEdits = new Map<string, Promise<void>>();
+
   /**
    * Change a stored (not open) map: load it, apply `edit`, park it back as
-   * unsaved. The open map is edited in place by the callers instead.
+   * unsaved. The open map is edited in place by the callers instead. Edits of
+   * one map run in order: two at once would each start from the old copy.
    */
-  private async editParked(id: string, edit: (doc: RnodeDocument) => void): Promise<RnodeDocument | null> {
+  private editParked(id: string, edit: (doc: RnodeDocument) => void): Promise<RnodeDocument | null> {
+    const run = (this.parkedEdits.get(id) ?? Promise.resolve()).then(() => this.editParkedOnce(id, edit));
+    const settled: Promise<void> = run.then(() => undefined, () => undefined).then(() => {
+      if (this.parkedEdits.get(id) === settled) this.parkedEdits.delete(id);
+    });
+    this.parkedEdits.set(id, settled);
+    return run;
+  }
+
+  /** `loadFromLibrary` for a map about to be opened: never a copy that a
+   *  rename or an archive is still changing, or changed during the read. */
+  private async loadToOpen(id: string): Promise<RnodeDocument | null> {
+    for (;;) {
+      const editing = this.parkedEdits.get(id);
+      if (editing) await editing;
+      const rev = this.revOf(id);
+      const doc = await this.loadFromLibrary(id);
+      if (!this.parkedEdits.has(id) && this.revOf(id) === rev) return doc;
+    }
+  }
+
+  private async editParkedOnce(id: string, edit: (doc: RnodeDocument) => void): Promise<RnodeDocument | null> {
+    const listed = (): boolean => this.state.library.some((e) => e.documentId === id);
     const doc = await this.loadFromLibrary(id);
-    if (!doc) return null;
+    // Closed while it was being read: writing it back would bring it back.
+    if (!doc || !listed()) return null;
+    const live = this.model.doc;
+    if (live.documentId === id) {
+      // Opened meanwhile: the copy just read is older than the one on screen.
+      edit(live);
+      live.updatedAt = nowIso();
+      this.markDirty(id);
+      this.upsertEntry(this.activeEntry());
+      this.notify();
+      return live;
+    }
     edit(doc);
     doc.updatedAt = nowIso();
     await this.library.put(doc, { unsaved: true });
+    if (!listed()) return null;
     this.markDirty(id);
     this.upsertEntry({ documentId: id, title: doc.title, updatedAt: doc.updatedAt, archived: doc.archived ? true : undefined, unsaved: true });
     this.notify();
@@ -9222,23 +9283,19 @@ export class EditorStore {
     this.state.library = this.state.library.filter((e) => e.documentId !== id);
     if (wasActive) {
       const nextEntry = this.state.library.find((e) => !e.archived) ?? this.state.library[0];
-      const next = nextEntry ? await this.loadFromLibrary(nextEntry.documentId) : null;
+      const next = nextEntry ? await this.loadToOpen(nextEntry.documentId) : null;
       if (next) {
         this.activate(next);
         if (nextEntry?.unsaved && !this.isDocDirty(next.documentId)) this.markDirty(next.documentId);
       } else {
         const doc = DocumentModel.blankDiagram("Untitled diagram");
-        this.model = new DocumentModel(doc);
-        const library = this.state.library;
-        this.state = this.makeState();
+        // Through activate, like every other map: it drops the closed map's
+        // undo history (Ctrl+Z replayed it on the blank and threw), and it
+        // clears the file pointer. The blank belongs to NO file: an adapter
+        // still pointing at the deleted document's file would have the next
+        // Ctrl+S refused by the overwrite guard, stranding the new document.
+        this.activate(doc);
         this.centerDiagramCamera(doc);
-        this.state.library = library;
-        this.upsertEntry(this.activeEntry());
-        // The replacement blank belongs to NO file: the adapter must not keep
-        // pointing at the deleted document's file, or the next Ctrl+S would
-        // try to write the blank over it — and the overwrite guard would
-        // refuse, stranding the new document.
-        this.applyDocFile(null);
         this.markDirty(this.model.doc.documentId); // a blank nobody has saved
         this.upsertEntry(this.activeEntry());
       }
@@ -9278,7 +9335,7 @@ export class EditorStore {
     if (id === this.model.doc.documentId) return;
     this.commitDraftOnLeave();
     const entry = this.state.library.find((e) => e.documentId === id);
-    const doc = await this.loadFromLibrary(id);
+    const doc = await this.loadToOpen(id);
     if (!doc) {
       this.toast(`Cannot open "${entry?.title ?? "document"}" — ${documentLoadErrorLabel("incompatible-schema")}`);
       return;

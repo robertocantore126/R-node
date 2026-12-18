@@ -239,7 +239,8 @@ function dispatchPool(): void {
 function ensurePoolWorker(): void {
   resetPoolIfCtorChanged();
   const max = poolSize();
-  while (poolWorkers.length < max && poolWorkers.length < jobQueue.length + (max - idleWorkers.length)) {
+  // One worker per waiting job that no idle worker can take.
+  while (poolWorkers.length < max && idleWorkers.length < jobQueue.length) {
     const worker = new Worker(new URL("./imageImport.worker.ts", import.meta.url), { type: "module" });
     poolWorkers.push(worker);
     idleWorkers.push(worker);

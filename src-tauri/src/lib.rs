@@ -398,7 +398,11 @@ fn rename_document(from: String, to: String) -> Result<(), String> {
     if from == to {
         return Ok(());
     }
-    if Path::new(&to).exists() {
+    // On a case-insensitive disk "Notes" already exists when "notes" does: it
+    // is the same file, and changing only the case of its name is allowed.
+    let case_only = from.to_lowercase() == to.to_lowercase()
+        && matches!((fs::canonicalize(&from), fs::canonicalize(&to)), (Ok(a), Ok(b)) if a == b);
+    if !case_only && Path::new(&to).exists() {
         return Err(format!("a file already exists at {to}"));
     }
     fs::rename(&from, &to).map_err(|e| format!("cannot rename {from} to {to}: {e}"))
@@ -618,6 +622,20 @@ mod tests {
         // Same file on both sides: nothing copied, the incomplete one counted.
         assert_eq!(copy_assets(f.clone(), f.clone(), vec![full, partial]).unwrap(), 1);
         compact_document(t).unwrap();
+    }
+
+    #[test]
+    fn rename_changes_only_the_case_but_never_overwrites() {
+        let path = temp_doc("rename-case");
+        let dir = path.parent().unwrap();
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        write_document(at("notes.rnode"), "{\"x\":1}".into(), Some(true)).unwrap();
+        rename_document(at("notes.rnode"), at("Notes.rnode")).unwrap();
+        assert_eq!(dir_files(dir), vec!["Notes.rnode".to_string()]);
+
+        write_document(at("Other.rnode"), "{\"x\":2}".into(), Some(true)).unwrap();
+        assert!(rename_document(at("Notes.rnode"), at("Other.rnode")).is_err());
+        assert_eq!(read_document(at("Other.rnode")).unwrap().as_deref(), Some("{\"x\":2}"));
     }
 
     #[test]
