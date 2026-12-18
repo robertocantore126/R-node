@@ -738,9 +738,11 @@ export class Renderer {
 
     // BFS from root, then floating nodes on top.
     const seen = new Set<string>();
+    // Read by index: shift() moves the whole queue, and on a 50k-topic map
+    // that alone was ~200 ms after every edit.
     const queue = [sheet.rootNodeId];
-    while (queue.length > 0) {
-      const id = queue.shift()!;
+    for (let head = 0; head < queue.length; head++) {
+      const id = queue[head];
       const n = sheet.nodes[id];
       if (!n || seen.has(id)) continue;
       seen.add(id);
@@ -761,13 +763,13 @@ export class Renderer {
       // placed it too).
       const bringsTree = isChartNote(n) || sheet.structure.structureType === "diagram";
       if (bringsTree && (state.showHidden === true || !n.collapsed)) {
-        const stack = [...n.childrenIds];
-        while (stack.length > 0) {
-          const k = sheet.nodes[stack.shift()!];
+        const tree = [...n.childrenIds];
+        for (let head = 0; head < tree.length; head++) {
+          const k = sheet.nodes[tree[head]];
           if (!k || seen.has(k.id)) continue;
           seen.add(k.id);
           add(k);
-          if (state.showHidden === true || !k.collapsed) stack.push(...k.childrenIds);
+          if (state.showHidden === true || !k.collapsed) tree.push(...k.childrenIds);
         }
       }
     }
@@ -3200,9 +3202,8 @@ export class Renderer {
   private hiddenCount(n: MindNode, sheet: Sheet): number {
     let count = 0;
     const queue = [...n.childrenIds];
-    while (queue.length) {
-      const id = queue.shift()!;
-      const c = sheet.nodes[id];
+    for (let head = 0; head < queue.length; head++) {
+      const c = sheet.nodes[queue[head]];
       if (!c) continue;
       count++;
       if (!c.collapsed) queue.push(...c.childrenIds);

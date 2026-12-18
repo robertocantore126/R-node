@@ -167,7 +167,7 @@ function pathDirname(p: string): string {
  * unchanged — which is exactly why this has to be right here.
  *
  * Every open path reaches this: `.rnode.json`, `.rnode.zip` and `openDesktop`,
- * which round-trips a document it has just read out of its own `.rnode` file.
+ * which reads the document out of its own `.rnode` file.
  */
 function sanitizeTitleRuns(raw: unknown): TextRun[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -1193,11 +1193,16 @@ export class EditorStore {
    *  timing event, and a failure event instead of a silent half-applied tree
    *  (tracer 2.0 layout row: start, end, node-calc, constraint, failure). */
   private applyLayoutTraced(force: boolean, clearManual = false): void {
-    const nodes = Object.keys(this.sheet.nodes).length;
-    const manual = Object.values(this.sheet.nodes).filter((n) => n.position.manual).length;
-    trace.mark("layout", "layout:start", { nodes, manual });
-    trace.mark("layout", "layout:node-calc", { nodes });
-    trace.mark("layout", "layout:constraint", { force, manual });
+    // Counted for the trace alone: not worth a pass over the map without it.
+    let nodes = 0;
+    if (trace.enabled) {
+      const all = Object.values(this.sheet.nodes);
+      nodes = all.length;
+      const manual = all.filter((n) => n.position.manual).length;
+      trace.mark("layout", "layout:start", { nodes, manual });
+      trace.mark("layout", "layout:node-calc", { nodes });
+      trace.mark("layout", "layout:constraint", { force, manual });
+    }
     const t = typeof performance !== "undefined" ? performance.now() : 0;
     try {
       applyLayout(this.sheet, force, this.measurer, clearManual);
@@ -1673,11 +1678,11 @@ export class EditorStore {
       return false;
     }
     // The file becomes THIS document's file before switchToDoc runs (inside
-    // importDocumentFromJson): the switch points the adapter and the asset
+    // importDocument): the switch points the adapter and the asset
     // store at it — both roots always move together (the T19 trap).
     const previousPath = this.docFilePaths.get(doc.documentId);
     this.docFilePaths.set(doc.documentId, file);
-    if (!this.importDocumentFromJson(JSON.stringify(doc))) {
+    if (!this.importDocument(doc)) {
       // Declined or refused: the open copy (if any) keeps its own file.
       if (previousPath) this.docFilePaths.set(doc.documentId, previousPath);
       else this.docFilePaths.delete(doc.documentId);
@@ -1972,7 +1977,7 @@ export class EditorStore {
           this.toast("Not a valid R-node file");
           return;
         }
-        const id = this.importDocumentFromJson(JSON.stringify(doc));
+        const id = this.importDocument(doc);
         if (id) await this.settleOpenedDocument();
         if (id) this.toast(`Opened ${file.name}`);
         else if (!this.importDeclined) this.toast("Not a valid R-node file");
@@ -2055,7 +2060,7 @@ export class EditorStore {
       );
       return;
     }
-    const id = this.importDocumentFromJson(JSON.stringify(result.doc));
+    const id = this.importDocument(result.doc);
     if (!id) {
       if (!this.importDeclined) this.toast(`Could not open ${fileName}: ${documentLoadErrorLabel("incompatible-schema")}`);
       return;
@@ -2109,6 +2114,14 @@ export class EditorStore {
     } catch {
       return null;
     }
+    return this.importDocument(raw);
+  }
+
+  /**
+   * Validate and open a parsed document. It takes ownership: parts of `raw`
+   * become the open map, so the caller must not go on using it.
+   */
+  private importDocument(raw: unknown): string | null {
     this.importDeclined = false;
     const doc = this.validateImportedDoc(raw);
     if (!doc) return null;

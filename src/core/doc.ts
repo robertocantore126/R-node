@@ -63,8 +63,9 @@ export class DocumentModel {
     const out: string[] = [];
     const queue = [id];
     const seen = new Set<string>();
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
+    // Read by index: shift() moves the whole queue, quadratic on a big branch.
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
       if (seen.has(cur)) continue;
       seen.add(cur);
       out.push(cur);
