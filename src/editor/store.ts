@@ -6753,10 +6753,20 @@ export class EditorStore {
     }
     // 2) Then the blobs — NOT undoable, and deliberately after the cards:
     // the op above is the undoable half; the byte deletion is the purge half.
-    for (const id of report.blobs) await store.delete(id);
+    // Only while this map is open: on the desktop the store follows the open
+    // map, and the same picture can be in use in the file of the next one.
+    const doc = this.model.doc;
+    for (const id of report.blobs) {
+      if (this.model.doc !== doc) {
+        this.toast("Collection stopped — another map was opened");
+        return;
+      }
+      await store.delete(id);
+    }
     // Desktop: SQLite keeps freed pages for reuse, so the file only shrinks
     // after a VACUUM — without it the bytes reported here were not recovered.
-    if (store instanceof TauriAssetStore && report.blobs.length > 0) {
+    if (store instanceof TauriAssetStore && report.blobs.length > 0 && this.model.doc === doc) {
+      this.toast("Shrinking the file…"); // seconds on a big one, and the window stays usable
       try {
         await store.compact();
       } catch (e) {

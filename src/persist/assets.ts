@@ -313,6 +313,15 @@ export class TauriAssetStore implements AssetStore {
    *  first save, then whatever open/save-as chose. Null resets to default. */
   private path: string | null = null;
   private defaultPath: Promise<string> | null = null;
+  /** Bumped by setRoot, so an adoption can tell the store was pointed away. */
+  private roots = 0;
+  /**
+   * The move in progress, or the last one, while the store still points at the
+   * file it adopted. The window stays usable during "Save as…", so a picture
+   * can be added while the others are being copied: it lands in the old file
+   * and has to follow the map into the new one.
+   */
+  private adoption: { from: string; to: string; done: boolean; late: Set<string> } | null = null;
 
   private invoke(): TauriInvoke {
     const api = typeof window !== "undefined" ? window.__TAURI__ : undefined;
@@ -325,6 +334,8 @@ export class TauriAssetStore implements AssetStore {
     this.path = path;
     this.defaultPath = null;
     this.metaCache.clear();
+    this.adoption = null;
+    this.roots++;
   }
 
   private async currentPath(): Promise<string> {
@@ -341,6 +352,7 @@ export class TauriAssetStore implements AssetStore {
 
   async putUnderId(id: string, levels: Record<AssetLevel, AssetBlob>, meta: AssetMeta): Promise<void> {
     const path = await this.currentPath();
+    const roots = this.roots;
     const parts: [string, Uint8Array][] = [];
     for (const level of ["original", "large", "small"] as const) {
       parts.push([level, new Uint8Array(await levels[level].blob.arrayBuffer())]);
@@ -360,6 +372,10 @@ export class TauriAssetStore implements AssetStore {
     await this.invoke()("put_asset", body, {
       headers: { "x-rnode-args": encodeURIComponent(JSON.stringify(args)) },
     });
+    // Written to the file the map is moving out of (see `adoption`).
+    const move = this.roots === roots && this.adoption?.from === path ? this.adoption : null;
+    if (move?.done) await this.copyBetween(move.from, move.to, [id]);
+    else move?.late.add(id);
     this.metaCache.set(id, meta);
   }
 
@@ -468,13 +484,35 @@ export class TauriAssetStore implements AssetStore {
     // Returns how many referenced assets could NOT be copied (missing meta or
     // any level): skipping is right (failing the whole save for one image
     // would be worse), but the caller must tell the user, not stay silent.
+    //
+    // Rejects, switching nothing, when the store was pointed at another file
+    // meanwhile: another map is open, and this one must not be written there.
     onProgress?.("write", 0, ids.length);
-    const skipped = await this.copyBetween(this.path, newPath, ids);
-    onProgress?.("write", ids.length, ids.length);
-    this.path = newPath;
-    this.defaultPath = null;
-    this.metaCache.clear();
-    return skipped;
+    const roots = this.roots;
+    const move = { from: await this.currentPath(), to: newPath, done: false, late: new Set<string>() };
+    const copy = async (some: string[]): Promise<number> => {
+      const missing = await this.copyBetween(move.from, newPath, some);
+      if (this.roots !== roots) throw new Error("another map was opened while the images were being copied");
+      return missing;
+    };
+    if (this.roots === roots) this.adoption = move;
+    try {
+      let skipped = await copy(ids);
+      while (move.late.size > 0) {
+        const late = [...move.late];
+        move.late.clear();
+        skipped += await copy(late);
+      }
+      onProgress?.("write", ids.length, ids.length);
+      move.done = true;
+      this.path = newPath;
+      this.defaultPath = null;
+      this.metaCache.clear();
+      return skipped;
+    } catch (e) {
+      if (this.adoption === move) this.adoption = null;
+      throw e;
+    }
   }
 }
 

@@ -11,9 +11,9 @@
 //! write transaction and removes it on commit — at rest there is exactly one
 //! file.
 //!
-//! Each command opens the `.rnode` file at the path the frontend chose; the
-//! backend keeps no hidden state. Connections are short-lived, so there is
-//! nothing to share between commands.
+//! Each command opens the `.rnode` file at the path the frontend chose and
+//! closes it when done; nothing about a document is kept between commands.
+//! They run off the main thread, one change at a time: see `commands`.
 
 use rusqlite::Connection;
 use std::fs;
@@ -124,8 +124,7 @@ fn percent_decode(s: &str) -> Result<String, String> {
 /// Write the levels of one asset. The bytes travel as a RAW IPC body: passed
 /// as an argument they were serialized as a JSON array of numbers, so a 25 MB
 /// original crossed the bridge as a ~90 MB string.
-#[tauri::command]
-fn put_asset(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+fn put_asset_request(request: &tauri::ipc::Request<'_>) -> Result<(PutAssetArgs, Vec<u8>), String> {
     let header = request
         .headers()
         .get("x-rnode-args")
@@ -136,6 +135,11 @@ fn put_asset(request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let tauri::ipc::InvokeBody::Raw(body) = request.body() else {
         return Err("put_asset: expected a raw byte body".into());
     };
+    // The request cannot leave this call; the copy goes to the writing thread.
+    Ok((args, body.clone()))
+}
+
+fn put_asset(args: PutAssetArgs, body: &[u8]) -> Result<(), String> {
     let mut levels = Vec::with_capacity(args.levels.len());
     let mut at = 0usize;
     for (level, len) in args.levels {
@@ -154,7 +158,6 @@ fn put_asset(request: tauri::ipc::Request<'_>) -> Result<(), String> {
 /// and nothing is held in the webview. Returns how many ids could NOT be
 /// copied because the source lacks one of their four levels. `to` is created
 /// if needed; `from` never is.
-#[tauri::command]
 fn copy_assets(from: String, to: String, ids: Vec<String>) -> Result<u32, String> {
     const COMPLETE: &str = "SELECT COUNT(DISTINCT level) FROM src.assets \
          WHERE id = ?1 AND level IN ('original', 'large', 'small', 'meta') AND length(bytes) > 0";
@@ -211,7 +214,6 @@ fn copy_assets(from: String, to: String, ids: Vec<String>) -> Result<u32, String
 /// Give the pages freed by deleted assets back to the filesystem. SQLite keeps
 /// them for reuse, so without this the orphan GC reported megabytes recovered
 /// while the file did not shrink.
-#[tauri::command]
 fn compact_document(path: String) -> Result<(), String> {
     let conn = open_readable(&path)?;
     conn.execute_batch("VACUUM").map_err(|e| e.to_string())
@@ -221,7 +223,6 @@ fn compact_document(path: String) -> Result<(), String> {
 /// that were never saved, and those maps do not survive a restart on the
 /// desktop — so whatever the file holds when the app starts is unreachable.
 /// Without this it only ever grew.
-#[tauri::command]
 fn clear_scratch(app: AppHandle) -> Result<(), String> {
     let dir = app
         .path()
@@ -257,17 +258,7 @@ fn asset_bytes(path: &str, id: &str, level: &str) -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Read one asset level as RAW bytes over IPC (no JSON-array-of-numbers
-/// inflation: an original of tens of MB must not be serialized as fifty
-/// million numbers). `tauri::ipc::Response` sends an ArrayBuffer to the
-/// frontend (verified for Tauri 2.11.5).
-#[tauri::command]
-fn get_asset(path: String, id: String, level: String) -> Result<Response, String> {
-    Ok(Response::new(asset_bytes(&path, &id, &level)?))
-}
-
 /// Remove every level of an asset (the whole `assets/<id>` group).
-#[tauri::command]
 fn delete_asset(path: String, id: String) -> Result<(), String> {
     let conn = open_readable(&path)?;
     conn.execute("DELETE FROM assets WHERE id = ?1", [id])
@@ -275,7 +266,6 @@ fn delete_asset(path: String, id: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
 fn list_assets(path: String) -> Result<Vec<String>, String> {
     let conn = open_readable(&path)?;
     let mut stmt = conn
@@ -295,7 +285,6 @@ fn list_assets(path: String) -> Result<Vec<String>, String> {
 /// scratch.rnode`. Attaching an image to a never-saved map must work, so the
 /// file is created (with schema) here, and the first "Save as…" adopts its
 /// content into the user-chosen file.
-#[tauri::command]
 fn default_document_path(app: AppHandle) -> Result<String, String> {
     let dir = app
         .path()
@@ -365,7 +354,6 @@ async fn pick_document_file(
 /// Delete the `.rnode` file. Used by the rename-on-save flow, AFTER the new
 /// file is fully written and the app switched to it — the old file is only
 /// removed once the document provably lives at the new path.
-#[tauri::command]
 fn remove_document(path: String) -> Result<(), String> {
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -376,7 +364,6 @@ fn remove_document(path: String) -> Result<(), String> {
 
 /// Whether a file exists at `path`. The rename flow refuses to clobber an
 /// existing document under the new name.
-#[tauri::command]
 fn document_file_exists(path: String) -> Result<bool, String> {
     Ok(Path::new(&path).is_file())
 }
@@ -393,7 +380,6 @@ fn document_file_exists(path: String) -> Result<bool, String> {
 /// Refuses to overwrite an existing file. The check is not a guarantee against
 /// a racing process — it is the same check the caller shows in the GUI, kept
 /// here so the backend never silently destroys a document either way.
-#[tauri::command]
 fn rename_document(from: String, to: String) -> Result<(), String> {
     if from == to {
         return Ok(());
@@ -410,7 +396,6 @@ fn rename_document(from: String, to: String) -> Result<(), String> {
 
 /// Read the document JSON from `<path>`, or None when the file is missing or
 /// is not an R-node document. Never creates the file.
-#[tauri::command]
 fn read_document(path: String) -> Result<Option<String>, String> {
     // Distinguish "no file yet" (benign: nothing to read) from "the file
     // exists but cannot be opened" (permission, corrupt, I/O). Collapsing
@@ -436,7 +421,6 @@ fn read_document(path: String) -> Result<Option<String>, String> {
 /// The `documentId` stored in `<path>`, or None when there is no file or no
 /// document row. The save guard needs only this; reading it here spares
 /// parsing the whole document in the webview on every Ctrl+S.
-#[tauri::command]
 fn read_document_id(path: String) -> Result<Option<String>, String> {
     if !Path::new(&path).exists() {
         return Ok(None);
@@ -462,7 +446,6 @@ fn read_document_id(path: String) -> Result<Option<String>, String> {
 /// file has gone — moved, renamed or deleted outside the app — used to
 /// recreate it silently with the document and none of its images, and
 /// report "Saved".
-#[tauri::command]
 fn write_document(path: String, data: String, create: Option<bool>) -> Result<(), String> {
     if !create.unwrap_or(false) && !Path::new(&path).is_file() {
         return Err(format!(
@@ -479,6 +462,191 @@ fn write_document(path: String, data: String, create: Option<bool>) -> Result<()
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The commands the frontend calls. Each one runs its work (the functions
+/// above) on a blocking thread: a plain `fn` command runs on the MAIN thread,
+/// where a VACUUM or a big save froze the window until it ended.
+///
+/// The main thread used to run them one at a time, and that order was load
+/// bearing: a rename fails on Windows while another command has the file open,
+/// and SQLite gives up on a busy file after five seconds, less than a VACUUM
+/// can take. `FILES` keeps it: reads share it, everything else has it alone.
+/// It is only ever waited for on a blocking thread, so EVERY command that
+/// touches a document has to live here.
+mod commands {
+    use super::*;
+    use std::sync::{PoisonError, RwLock};
+
+    static FILES: RwLock<()> = RwLock::new(());
+
+    async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        tauri::async_runtime::spawn_blocking(work).await.map_err(|e| e.to_string())?
+    }
+
+    /// Run `work` beside other reads, never beside a change.
+    async fn reading<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        blocking(move || {
+            let _files = FILES.read().unwrap_or_else(PoisonError::into_inner);
+            work()
+        })
+        .await
+    }
+
+    /// Run `work` alone.
+    async fn changing<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        blocking(move || {
+            let _files = FILES.write().unwrap_or_else(PoisonError::into_inner);
+            work()
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn put_asset(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+        let (args, body) = put_asset_request(&request)?;
+        changing(move || super::put_asset(args, &body)).await
+    }
+
+    #[tauri::command]
+    pub async fn copy_assets(from: String, to: String, ids: Vec<String>) -> Result<u32, String> {
+        changing(move || super::copy_assets(from, to, ids)).await
+    }
+
+    #[tauri::command]
+    pub async fn compact_document(path: String) -> Result<(), String> {
+        changing(move || super::compact_document(path)).await
+    }
+
+    #[tauri::command]
+    pub async fn clear_scratch(app: AppHandle) -> Result<(), String> {
+        changing(move || super::clear_scratch(app)).await
+    }
+
+    /// RAW bytes over IPC (no JSON-array-of-numbers inflation: an original of
+    /// tens of MB must not be serialized as fifty million numbers).
+    /// `tauri::ipc::Response` sends an ArrayBuffer to the frontend (verified
+    /// for Tauri 2.11.5).
+    #[tauri::command]
+    pub async fn get_asset(path: String, id: String, level: String) -> Result<Response, String> {
+        reading(move || asset_bytes(&path, &id, &level)).await.map(Response::new)
+    }
+
+    #[tauri::command]
+    pub async fn delete_asset(path: String, id: String) -> Result<(), String> {
+        changing(move || super::delete_asset(path, id)).await
+    }
+
+    #[tauri::command]
+    pub async fn list_assets(path: String) -> Result<Vec<String>, String> {
+        reading(move || super::list_assets(path)).await
+    }
+
+    #[tauri::command]
+    pub async fn default_document_path(app: AppHandle) -> Result<String, String> {
+        changing(move || super::default_document_path(app)).await
+    }
+
+    #[tauri::command]
+    pub async fn remove_document(path: String) -> Result<(), String> {
+        changing(move || super::remove_document(path)).await
+    }
+
+    #[tauri::command]
+    pub async fn document_file_exists(path: String) -> Result<bool, String> {
+        reading(move || super::document_file_exists(path)).await
+    }
+
+    #[tauri::command]
+    pub async fn rename_document(from: String, to: String) -> Result<(), String> {
+        changing(move || super::rename_document(from, to)).await
+    }
+
+    #[tauri::command]
+    pub async fn read_document(path: String) -> Result<Option<String>, String> {
+        reading(move || super::read_document(path)).await
+    }
+
+    #[tauri::command]
+    pub async fn read_document_id(path: String) -> Result<Option<String>, String> {
+        reading(move || super::read_document_id(path)).await
+    }
+
+    #[tauri::command]
+    pub async fn write_document(path: String, data: String, create: Option<bool>) -> Result<(), String> {
+        changing(move || super::write_document(path, data, create)).await
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use tauri::async_runtime::{block_on, spawn};
+
+        /// A document with `n` images of 300 KB, in a directory of its own.
+        fn document(name: &str, n: usize) -> (std::path::PathBuf, String) {
+            let dir = std::env::temp_dir().join(format!("rnode-lock-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Map.rnode").to_string_lossy().into_owned();
+            super::super::write_document(path.clone(), "{\"v\":0}".into(), Some(true)).unwrap();
+            let bytes = vec![7u8; 100_000];
+            for i in 0..n {
+                let levels: Vec<(String, &[u8])> = ["original", "large", "small", "meta"].iter().map(|l| (l.to_string(), &bytes[..])).collect();
+                put_levels(&path, &format!("img{i}"), &levels).unwrap();
+            }
+            (dir, path)
+        }
+
+        #[test]
+        fn overlapping_commands_on_one_file_all_succeed() {
+            let (dir, path) = document("overlap", 60);
+            block_on(async {
+                let mut jobs = Vec::new();
+                for round in 0..6 {
+                    let p = path.clone();
+                    jobs.push(spawn(async move { compact_document(p).await }));
+                    for i in 0..10 {
+                        let p = path.clone();
+                        jobs.push(spawn(async move { get_asset(p, format!("img{i}"), "original".into()).await.map(|_| ()) }));
+                    }
+                    let p = path.clone();
+                    jobs.push(spawn(async move { write_document(p, format!("{{\"v\":{round}}}"), None).await }));
+                    let p = path.clone();
+                    jobs.push(spawn(async move { delete_asset(p, format!("img{}", 50 + round)).await }));
+                    // There and back: Windows refuses to move an open file.
+                    let there = path.replace("Map.rnode", &format!("Other{round}.rnode"));
+                    let p = path.clone();
+                    jobs.push(spawn(async move {
+                        changing(move || {
+                            super::super::rename_document(p.clone(), there.clone())?;
+                            super::super::rename_document(there, p)
+                        })
+                        .await
+                    }));
+                }
+                for job in jobs {
+                    job.await.unwrap().unwrap();
+                }
+                assert_eq!(list_assets(path.clone()).await.unwrap().len(), 54);
+                assert!(read_document(path.clone()).await.unwrap().is_some());
+            });
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "one file at rest");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_command_waiting_for_its_turn_does_not_block_its_caller() {
+            let (dir, path) = document("wait", 1);
+            let busy = FILES.write().unwrap_or_else(PoisonError::into_inner);
+            // Polled here, on this thread: it must come back unfinished.
+            let mut read = Box::pin(read_document(path));
+            let pending = block_on(std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx).is_pending())));
+            assert!(pending);
+            drop(busy);
+            assert_eq!(block_on(read).unwrap().as_deref(), Some("{\"v\":0}"));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -672,21 +840,21 @@ pub fn run() {
             }
         }))
         .invoke_handler(tauri::generate_handler![
-            put_asset,
-            copy_assets,
-            compact_document,
-            clear_scratch,
-            read_document_id,
-            get_asset,
-            delete_asset,
-            list_assets,
-            default_document_path,
+            commands::put_asset,
+            commands::copy_assets,
+            commands::compact_document,
+            commands::clear_scratch,
+            commands::read_document_id,
+            commands::get_asset,
+            commands::delete_asset,
+            commands::list_assets,
+            commands::default_document_path,
             pick_document_file,
-            read_document,
-            write_document,
-            remove_document,
-            document_file_exists,
-            rename_document
+            commands::read_document,
+            commands::write_document,
+            commands::remove_document,
+            commands::document_file_exists,
+            commands::rename_document
         ])
         .run(tauri::generate_context!())
         .expect("error while running r-node");
