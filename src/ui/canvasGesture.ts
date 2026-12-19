@@ -6,7 +6,7 @@
  * exactly one of them. Fingers go through touchGestures.ts instead.
  */
 import { Machine, type TransitionTable } from "../editor/machine";
-import type { ImageSlot, InkStroke, RelAnchor } from "../core/types";
+import type { GalleryItem, ImageSlot, InkStroke, RelAnchor } from "../core/types";
 
 export type ConnectGrip =
   | { kind: "new"; fromId: string; fromAnchor: RelAnchor }
@@ -39,7 +39,9 @@ export type CanvasGesture =
   /** A picture carried to another topic; `dropSlot` is the side it would take. */
   | { kind: "move-image"; nodeId: string; slot: ImageSlot; dropSlot: ImageSlot }
   /** A gallery cell in hand; `to` is the gap it would drop into. */
-  | { kind: "move-cell"; from: { nodeId: string; index: number }; to: { nodeId: string; index: number } | null }
+  | { kind: "move-cell"; from: { nodeId: string; index: number }; to: { nodeId: string; index: number; col?: number } | null }
+  /** A picture of a seamless gallery resized by its edges; `items` is the list as the press found it. */
+  | { kind: "resize-tile"; nodeId: string; index: number; items: GalleryItem[]; ex: -1 | 0 | 1; ey: -1 | 0 | 1; startX: number; startY: number }
   | { kind: "connect"; grip: ConnectGrip }
   /**
    * Reshaping the selected relationship (draw.io): moving a bend, pulling a
@@ -59,7 +61,7 @@ const BACK_TO_IDLE = ["idle"] as const;
 
 /** A gesture only ever starts from idle and only ever ends there. */
 export const CANVAS_GESTURE_TABLE: TransitionTable<CanvasGesture> = {
-  idle: ["pan", "marquee", "node-drag", "group-drag", "boundary-drag", "resize-topic", "resize-freeform", "resize-item", "transform-topic", "rotate-item", "resize-image", "move-image", "move-cell", "connect", "rel-bend", "chart-grow", "ink-stroke", "ink-erase"],
+  idle: ["pan", "marquee", "node-drag", "group-drag", "boundary-drag", "resize-topic", "resize-freeform", "resize-item", "transform-topic", "rotate-item", "resize-image", "move-image", "move-cell", "resize-tile", "connect", "rel-bend", "chart-grow", "ink-stroke", "ink-erase"],
   pan: BACK_TO_IDLE,
   marquee: BACK_TO_IDLE,
   "node-drag": BACK_TO_IDLE,
@@ -73,6 +75,7 @@ export const CANVAS_GESTURE_TABLE: TransitionTable<CanvasGesture> = {
   "resize-image": BACK_TO_IDLE,
   "move-image": BACK_TO_IDLE,
   "move-cell": BACK_TO_IDLE,
+  "resize-tile": BACK_TO_IDLE,
   connect: BACK_TO_IDLE,
   "rel-bend": BACK_TO_IDLE,
   "chart-grow": BACK_TO_IDLE,
@@ -95,5 +98,5 @@ export function gestureHoldsKeyboard(gesture: CanvasGesture): boolean {
 }
 
 export function isResizeGesture(kind: CanvasGesture["kind"]): boolean {
-  return kind === "resize-topic" || kind === "resize-freeform" || kind === "resize-item" || kind === "transform-topic" || kind === "rotate-item" || kind === "resize-image";
+  return kind === "resize-topic" || kind === "resize-freeform" || kind === "resize-item" || kind === "transform-topic" || kind === "rotate-item" || kind === "resize-image" || kind === "resize-tile";
 }

@@ -15,6 +15,7 @@
  *  - the renderer injects a canvas-backed measurer (real `measureText`);
  *  - pure layout code and tests default to a deterministic heuristic.
  */
+import { MASONRY_BLEED, MASONRY_COL_W, MASONRY_COLS, MASONRY_EMPTY_H, masonryLayout } from "./masonry";
 import type { ImageSlot, MindNode, Sheet, Style, TextRun } from "../core/types";
 import { nodeRuns } from "../core/text";
 import { isBarePicture } from "../core/freeform";
@@ -794,7 +795,9 @@ export interface GalleryExtent {
   count: number;
   /** Chart mode (`Style.gallery.chart`): framed slots, pictures contained. */
   chart: boolean;
-  /** Gap between cells — GALLERY_GAP, or CHART_GAP for a chart. */
+  /** Seamless mode (`Style.gallery.masonry`): cells of their own sizes. */
+  masonry: boolean;
+  /** Gap between cells — GALLERY_GAP, CHART_GAP for a chart, 0 when seamless. */
   gap: number;
 }
 
@@ -816,6 +819,9 @@ export interface GalleryCell {
    * (contain). The painters read THIS, so the two fits are one code path.
    */
   pic: { x: number; y: number; w: number; h: number };
+  /** Seamless mode: how far the exports paint under the next picture, right
+   *  and down, so that no viewer shows a hairline between the two. */
+  bleed?: { r: number; b: number };
   /**
    * The centred part of the source that fills the cell ("cover"), in
    * NORMALISED 0..1 units of the original. Normalised rather than in pixels
@@ -1113,6 +1119,7 @@ export function gridCells(
  */
 export function galleryExtent(n: MindNode): GalleryExtent | null {
   const g = n.style.gallery;
+  if (g?.masonry) return masonryExtent(g);
   if (!g || g.items.length === 0) return null;
   if (g.chart) return chartExtent(g);
   const count = g.items.length;
@@ -1142,7 +1149,29 @@ export function galleryExtent(n: MindNode): GalleryExtent | null {
     captionH,
     count,
     chart: false,
+    masonry: false,
     gap: GALLERY_GAP,
+  };
+}
+
+/** The seamless gallery: its width is always four columns, and with no picture
+ *  yet it is an empty board to drop the first one on. */
+function masonryExtent(g: NonNullable<MindNode["style"]["gallery"]>): GalleryExtent {
+  const cellW = Math.max(16, g.cellW ?? MASONRY_COL_W);
+  const h = cellW * (g.items.length > 0 ? masonryLayout(g.items).h : MASONRY_EMPTY_H);
+  return {
+    w: cellW * MASONRY_COLS,
+    h,
+    cellW,
+    cellPicH: cellW,
+    cellH: cellW,
+    cols: MASONRY_COLS,
+    rows: 0,
+    captionH: 0,
+    count: g.items.length,
+    chart: false,
+    masonry: true,
+    gap: 0,
   };
 }
 
@@ -1173,6 +1202,7 @@ function chartExtent(g: NonNullable<MindNode["style"]["gallery"]>): GalleryExten
     captionH,
     count,
     chart: true,
+    masonry: false,
     gap: CHART_GAP,
   };
 }
@@ -1251,6 +1281,8 @@ export function positionedImageSlots(
   items: PositionedSlot[];
   gallery: GalleryExtent | null;
   cells: GalleryCell[];
+  /** Top left corner of the gallery's grid (the box's when there is none). */
+  grid: { x: number; y: number };
 } {
   const slots = slotSizes(n, resolveImage);
   const gallery = galleryExtent(n);
@@ -1273,11 +1305,34 @@ export function positionedImageSlots(
   // `midW` already excludes the grid's own reservation (it is vertical), so
   // the grid centres in the column the side images leave behind.
   const cells: GalleryCell[] = [];
+  const grid = { x: box.x, y: box.y };
   if (gallery) {
     const belowGrid = slots.bottom ? slots.bottom.h + IMAGE_GAP : 0;
     const gridTop = box.y + box.h - pad - belowGrid - gallery.h;
     const gridLeft = midL + (midW - gallery.w) / 2;
     const g = n.style.gallery!;
+    grid.x = gridLeft;
+    grid.y = gridTop;
+    if (gallery.masonry) {
+      const u = gallery.cellW;
+      const { tiles } = masonryLayout(g.items);
+      tiles.forEach((t, i) => {
+        const { id, caption } = g.items[i];
+        const r = { x: gridLeft + t.x * u, y: gridTop + t.y * u, w: t.w * u, h: t.h * u };
+        const below = tiles.some((o) => o.y > t.y && o.x < t.x + t.w && o.x + o.w > t.x);
+        cells.push({
+          id,
+          caption: (caption ?? "").trim(),
+          ...r,
+          pic: r,
+          bleed: { r: t.x + t.w < MASONRY_COLS ? MASONRY_BLEED : 0, b: below ? MASONRY_BLEED : 0 },
+          crop: coverCrop(id ? resolveImage?.(id) ?? null : null, t.w / t.h),
+          captionY: r.y + r.h,
+          captionH: 0,
+        });
+      });
+      return { slots, insets, sidePadW, midL, midW, items, gallery, cells, grid };
+    }
     // gridCells owns the "cards in a wrapping grid" arithmetic; these cells
     // only add the caption band under each picture (which gridCells must not
     // know about — the caption is gallery chrome, not grid geometry).
@@ -1305,7 +1360,7 @@ export function positionedImageSlots(
       });
     }
   }
-  return { slots, insets, sidePadW, midL, midW, items, gallery, cells };
+  return { slots, insets, sidePadW, midL, midW, items, gallery, cells, grid };
 }
 
 /**
@@ -1354,7 +1409,10 @@ function extentKey(n: MindNode, slots: SlotSizes): string {
   // other way a grid taller than its own box, starting above the topic's top
   // edge and painting over the title.
   const g = s.gallery;
-  const gal = g
+  const seamless = g?.masonry ? masonryExtent(g) : null;
+  const gal = seamless
+    ? `seamless:${seamless.w}x${seamless.h}`
+    : g
     ? `${g.items.length}:${g.cellW ?? ""}:${g.aspect ?? ""}:${g.cols ?? ""}:${g.items.some((it) => (it.caption ?? "").trim() !== "") ? 1 : 0}:${g.chart ? "chart" : ""}`
     : "";
   return `${runs}|${s.code ? "code:" + s.code.lang : ""}|${s.width ?? ""}|${s.height ?? ""}|${s.fontSize ?? ""}|${s.fontFamily ?? ""}|${s.fontWeight ?? ""}|${s.italic ? 1 : 0}|${s.padding ?? ""}|${s.shape ?? ""}|${s.textScaleX ?? 1}|${s.textScaleY ?? 1}|${s.imageWidth ?? ""}|${s.imageHeight ?? ""}|${isBarePicture(n) ? "pic" : ""}|${s.freeformPosition && s.freeTransform !== false ? "ft" : ""}|${sz(slots.top)}|${sz(slots.bottom)}|${sz(slots.left)}|${sz(slots.right)}|${gal}`;

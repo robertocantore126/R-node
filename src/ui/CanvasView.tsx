@@ -15,6 +15,7 @@ import { getAssetStore } from "../persist/assets";
 import { screenToWorld, wheelZoomFactor, worldToScreen } from "../render/viewport";
 import { imageResolver, measureNode } from "../layout/mindmap";
 import { anchorAt, borderAnchor, dragElbowSegment, innerPoints, worldWaypoints } from "../layout/relationship";
+import { masonryDropAt, resizeTile, tileEdgesAt, tileSpan, type TileEdges } from "../layout/masonry";
 import { createCanvasTextMeasurer, chartGrowDelta, chartGrowPitch, chartSlotIndex, GALLERY_CAPTION_SIZE, galleryInsertIndex, GROUP_LABEL_FONT, MAX_IMAGE_W, minTopicWidth } from "../layout/measure";
 import { isDescendantOf } from "../core/tree";
 import { slotKey } from "../core/ops";
@@ -148,6 +149,11 @@ function overlayImageResolver(sheet: Sheet): ReturnType<typeof imageResolver> {
   return lastResolver;
 }
 
+/** How close to the edge of a seamless gallery's picture a press resizes it. */
+const TILE_EDGE_PX = 8;
+
+const tileCursor = ({ ex, ey }: TileEdges): string => (!ey ? "ew-resize" : !ex ? "ns-resize" : ex === ey ? "nwse-resize" : "nesw-resize");
+
 export function CanvasView(): JSX.Element {
   const store = useStore();
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -235,7 +241,7 @@ export function CanvasView(): JSX.Element {
   // ghost preview and the drop). null = not over a node.
   const extDropSideRef = useRef<ImageSlot | null>(null);
   /** Live insertion caret for a gallery cell drag (T25) — see RenderState. */
-  const galleryDropRef = useRef<{ nodeId: string; index: number } | null>(null);
+  const galleryDropRef = useRef<RenderState["galleryDrop"]>(null);
   /** Live previews of a relationship / chart slider drag — see RenderState. */
   const relDraftRef = useRef<RenderState["relDraft"]>(null);
   const chartGrowRef = useRef<RenderState["chartGrow"]>(null);
@@ -404,6 +410,10 @@ export function CanvasView(): JSX.Element {
     else if (g.kind === "transform-topic") store.cancelTopicTransform();
     else if (g.kind === "rotate-item") store.cancelItemRotate();
     else if (g.kind === "resize-image") store.cancelImageResize();
+    else if (g.kind === "resize-tile") {
+      store.cancelImageResize();
+      store.selectGalleryCell(g.nodeId, g.index);
+    }
     else if (g.kind === "move-image") store.setDrop(null);
     trace.applied("gesture:cancel", { kind: g.kind, reason });
   }, [gesture, endGesture, store]);
@@ -1252,6 +1262,15 @@ export function CanvasView(): JSX.Element {
     // tier or to another place in this one; a plain click selects the CELL,
     // which is what Delete and the arrow keys then act on.
     const cellHit = s.relFrom ? null : renderer.hitTestGalleryCell(rs, world.x, world.y);
+    const tile = cellHit ? tileEdgeAt(world.x, world.y) : null;
+    if (cellHit && tile) {
+      store.selectGalleryCell(cellHit.nodeId, cellHit.index);
+      const items = store.doc.node(cellHit.nodeId)!.style.gallery!.items;
+      gesture.to({ kind: "resize-tile", nodeId: cellHit.nodeId, index: cellHit.index, items, ex: tile.ex, ey: tile.ey, startX: tile.x, startY: tile.y }, "pointerdown");
+      store.beginImageResize(cellHit.nodeId);
+      trace.applied("pointerdown:resize-tile", { id: cellHit.nodeId, index: cellHit.index, ex: tile.ex, ey: tile.ey });
+      return;
+    }
     if (cellHit) {
       gesture.to({ kind: "move-cell", from: { nodeId: cellHit.nodeId, index: cellHit.index }, to: null }, "pointerdown");
       // The picture and its caption band are one target: hitting either
@@ -1606,15 +1625,26 @@ export function CanvasView(): JSX.Element {
       const imageId = src?.style.gallery?.items[gs.from.index]?.id ?? null;
       const hit = rendererRef.current!.hitTest(rs, world.x, world.y);
       if (hit) {
-        const rects = rendererRef.current!.galleryCellRects(rs, hit);
-        gs.to = { nodeId: hit, index: galleryDropIndex(hit, rects, world.x, world.y) };
-        galleryDropRef.current = gs.to;
+        const moving = src?.style.gallery?.items[gs.from.index];
+        const drop = galleryDropAt(hit, world.x, world.y, moving ? tileSpan(moving) : 1);
+        gs.to = drop;
+        galleryDropRef.current = drop;
       } else {
         gs.to = null;
         galleryDropRef.current = null;
       }
       ghostRef.current = imageId ? { imageId, x: world.x, y: world.y, nodeId: gs.from.nodeId } : null;
       schedule();
+      return;
+    }
+    if (gs.kind === "resize-tile") {
+      if (!drag.moved && Math.hypot(x - drag.startX, y - drag.startY) < 4) return;
+      drag.moved = true;
+      const world = screenToWorld(s0.camera, sizeRef.current.w, sizeRef.current.h, x, y);
+      const at = rendererRef.current!.masonryPoint(currentRenderState(), gs.nodeId, world.x, world.y);
+      if (!at) return;
+      const next = resizeTile(gs.items, gs.index, gs, at.x - gs.startX, at.y - gs.startY, e.shiftKey);
+      store.setGalleryTileDraft(gs.nodeId, next.items, next.index);
       return;
     }
     if (gs.kind === "move-image") {
@@ -1672,6 +1702,7 @@ export function CanvasView(): JSX.Element {
       setResizeHover(!!rh);
       const onRelHandle = !!renderer && (!!renderer.hitTestConnectHandle(rs, w.x, w.y) || !!renderer.hitTestRelEnd(rs, w.x, w.y));
       const slider = renderer?.hitTestChartGrow(rs, w.x, w.y) ?? null;
+      const tile = rh || ih ? null : tileEdgeAt(w.x, w.y);
       const hoverHit = rh || ih ? null : (renderer?.hitTest(rs, w.x, w.y) ?? null);
       const overTab = !!renderer && (!hoverHit || !!store.doc.node(hoverHit)?.style.freeform) && !!renderer.hitTestGroupTab(rs, w.x, w.y);
       setHandleCursor(
@@ -1684,6 +1715,7 @@ export function CanvasView(): JSX.Element {
         : onRelHandle ? "crosshair"
         : slider ? (slider.grow === "col" ? "ew-resize" : "ns-resize")
         : overTab ? "grab"
+        : tile ? tileCursor(tile)
         : null,
       );
       setImgResizeHover(!!ih);
@@ -1881,6 +1913,7 @@ export function CanvasView(): JSX.Element {
       return;
     }
     if (gs.kind === "resize-image") return store.commitImageResize();
+    if (gs.kind === "resize-tile") return store.commitGalleryTile(gs.nodeId);
     if (gs.kind === "resize-topic") return store.commitResize();
     if (gs.kind === "resize-freeform") return store.commitCanvasResize();
     if (gs.kind === "resize-item") return store.commitItemResize();
@@ -1891,7 +1924,7 @@ export function CanvasView(): JSX.Element {
     // threshold in pointermove is what separates "grabbed it" from "clicked
     // near it", exactly as for the slot images.
     if (gs.kind === "move-cell") {
-      if (drag.moved && gs.to) store.moveGalleryCellTo(gs.from.nodeId, gs.from.index, gs.to.nodeId, gs.to.index);
+      if (drag.moved && gs.to) store.moveGalleryCellTo(gs.from.nodeId, gs.from.index, gs.to.nodeId, gs.to.index, gs.to.col);
       return;
     }
     // Image move dropped: assign the image to the highlighted node. A plain
@@ -1992,7 +2025,11 @@ export function CanvasView(): JSX.Element {
         // and Ctrl+C copies it. Still no rich editor on the canvas — the
         // field owns none of the §3 contract.
         const cellHit = renderer.hitTestGalleryCell(currentRenderState(), world.x, world.y);
-        if (cellHit && cellHit.nodeId === hit) {
+        if (cellHit?.nodeId === hit && store.sheet.nodes[hit]?.style.gallery?.masonry) {
+          // No title band here: a double click undoes the crop of a resize.
+          store.selectGalleryCell(hit, cellHit.index);
+          store.resetGalleryTile(hit, cellHit.index);
+        } else if (cellHit && cellHit.nodeId === hit) {
           store.selectGalleryCell(cellHit.nodeId, cellHit.index);
           setCaptionEdit({ nodeId: cellHit.nodeId, index: cellHit.index });
           trace.applied("dblclick:caption-edit", { id: cellHit.nodeId, index: cellHit.index });
@@ -2169,10 +2206,34 @@ export function CanvasView(): JSX.Element {
     }
   };
 
-  /** Where a drop over a gallery lands: a gap between cells, or — on a chart,
-   *  whose slots are fixed — the slot itself. */
-  const galleryDropIndex = (nodeId: string, rects: { x: number; y: number; w: number; h: number }[], wx: number, wy: number): number =>
-    store.doc.node(nodeId)?.style.gallery?.chart ? chartSlotIndex(rects, wx, wy) : galleryInsertIndex(rects, wx, wy);
+  /** Where a drop over a gallery lands: a gap between cells, the slot itself
+   *  on a chart, whose slots are fixed, or a place in one column of a
+   *  seamless gallery. `span` is the width, in columns, of the moved picture. */
+  const galleryDropAt = (nodeId: string, wx: number, wy: number, span = 1): NonNullable<RenderState["galleryDrop"]> & { col?: number } => {
+    const rs = currentRenderState();
+    const gallery = store.doc.node(nodeId)?.style.gallery;
+    const at = gallery?.masonry ? rendererRef.current?.masonryPoint(rs, nodeId, wx, wy) : null;
+    if (gallery && at) {
+      const drop = masonryDropAt(gallery.items, at.x, at.y, span);
+      return { nodeId, index: drop.before, col: drop.col, line: drop.line };
+    }
+    const rects = rendererRef.current?.galleryCellRects(rs, nodeId) ?? [];
+    return { nodeId, index: gallery?.chart ? chartSlotIndex(rects, wx, wy) : galleryInsertIndex(rects, wx, wy) };
+  };
+
+  /** The draggable edges of a seamless gallery's picture under a world point,
+   *  with that point in the gallery's columns; null away from any edge. */
+  const tileEdgeAt = (wx: number, wy: number): (TileEdges & { x: number; y: number }) | null => {
+    const s = store.getSnapshot();
+    if (s.relFrom) return null;
+    const renderer = rendererRef.current;
+    const rs = currentRenderState();
+    const cell = renderer?.hitTestGalleryCell(rs, wx, wy);
+    const at = cell ? renderer!.masonryPoint(rs, cell.nodeId, wx, wy) : null;
+    if (!cell || !at) return null;
+    const edges = tileEdgesAt(store.doc.node(cell.nodeId)!.style.gallery!.items, cell.index, at.x, at.y, TILE_EDGE_PX / s.camera.scale / at.colW);
+    return edges && { ...edges, x: at.x, y: at.y };
+  };
 
   const currentRenderState = (): RenderState => {
     const s = store.getSnapshot();
@@ -2382,6 +2443,7 @@ export function CanvasView(): JSX.Element {
               : gesture.state.corner === "w" || gesture.state.corner === "e" ? "ew-resize"
               : gesture.state.corner === "nw" || gesture.state.corner === "se" ? "nwse-resize" : "nesw-resize"
             )
+            : gesture.state.kind === "resize-tile" ? tileCursor(gesture.state)
             : handleCursor ? handleCursor
             : imgResizeHover || gesture.state.kind === "resize-image"
               ? "nwse-resize"
@@ -2463,8 +2525,7 @@ export function CanvasView(): JSX.Element {
           // keeps following the cursor; the caret is the promise.
           const isGallery = !!hit && !!store.doc.node(hit)?.style.gallery;
           if (isGallery) {
-            const rects = rendererRef.current?.galleryCellRects(rs, hit!) ?? [];
-            galleryDropRef.current = { nodeId: hit!, index: galleryDropIndex(hit!, rects, world.x, world.y) };
+            galleryDropRef.current = galleryDropAt(hit!, world.x, world.y);
             // hover may not change between dragover events, so the repaint
             // that draws the caret cannot ride on setHover's notify alone.
             schedule();
@@ -2549,13 +2610,13 @@ export function CanvasView(): JSX.Element {
             const hit = rendererRef.current?.hitTest(currentRenderState(), world.x, world.y) ?? null;
             const board = imageDropBoard(hit);
             const g = hit ? store.doc.node(hit)?.style.gallery : undefined;
-            const rects = hit && g ? rendererRef.current?.galleryCellRects(currentRenderState(), hit) ?? [] : [];
+            const at = hit && g ? galleryDropAt(hit, world.x, world.y) : null;
             trace.applied("drop:web", { source: item.source, hit: hit ?? "canvas" });
             await store.placeWebItem(item,
               !hit ? { kind: "canvas", x: world.x, y: world.y }
               : board ? { kind: "freeform", nodeId: board, x: world.x, y: world.y }
-              : g?.chart ? { kind: "chart", nodeId: hit, index: galleryDropIndex(hit, rects, world.x, world.y) }
-              : g ? { kind: "gallery", nodeId: hit, at: galleryDropIndex(hit, rects, world.x, world.y) }
+              : g?.chart && at ? { kind: "chart", nodeId: hit, index: at.index }
+              : at ? { kind: "gallery", nodeId: hit, at: at.index, col: at.col }
               : { kind: "topic", nodeId: hit, side: extDropSideRef.current ?? "top" });
             return;
           }
@@ -2614,9 +2675,8 @@ export function CanvasView(): JSX.Element {
               }
               files = [file];
             }
-            const rects = rendererRef.current?.galleryCellRects(currentRenderState(), target) ?? [];
-            const at = galleryDropIndex(target, rects, world.x, world.y);
-            const res = await store.addGalleryImageFilesAt(target, files, at);
+            const at = galleryDropAt(target, world.x, world.y);
+            const res = await store.addGalleryImageFilesAt(target, files, at.index, at.col);
             if (res.added === 0) store.toast(res.reason ?? "Could not import image");
             return;
           }

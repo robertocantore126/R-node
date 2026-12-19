@@ -127,7 +127,7 @@ export interface RenderState {
    * would be inserted into (T25). `index` counts the gaps, so it runs from 0
    * to the cell count inclusive — `cells.length` is "after the last one".
    */
-  galleryDrop?: { nodeId: string; index: number } | null;
+  galleryDrop?: { nodeId: string; index: number; line?: { x: number; y: number; w: number } } | null;
   /**
    * Marquee drag preview: ids of the topics inside the drag box — they wear
    * the selection ring BEFORE the release commits them (the box itself is a
@@ -1635,8 +1635,9 @@ export class Renderer {
 
     // 6) ghost preview of an image being dragged (internal reassignment) —
     // on top of everything, centered on the cursor, before the drop lands.
-    if (state.galleryDrop) this.drawGalleryDrop(theme, state);
     if (state.ghostImage) this.drawGhostImage(theme, state, state.ghostImage);
+    // Over the ghost, which would otherwise hide where the drop goes.
+    if (state.galleryDrop) this.drawGalleryDrop(theme, state);
 
     // 7) relationship editing: connection arrows, endpoint handles, the line
     // being drawn, and the chart slider's preview.
@@ -2681,7 +2682,8 @@ export class Renderer {
     if (state.gallerySel?.nodeId === n.id) {
       const { cells, gallery } = this.imageSlots(p);
       const c = cells[state.gallerySel.index];
-      if (c) {
+      if (c && gallery?.masonry) this.drawTileSelection(ctx, theme, c);
+      else if (c) {
         const h = c.h + (gallery && gallery.captionH > 0 ? gallery.captionH : 0);
         ctx.strokeStyle = theme.selection;
         this.strokeRing(ctx, { x: c.x, y: c.y, w: c.w, h }, RING_W_SELECTED);
@@ -3090,7 +3092,9 @@ export class Renderer {
     if (state.gallerySel?.nodeId === n.id) {
       const { cells, gallery } = this.imageSlots(p);
       const c = cells[state.gallerySel.index];
-      if (c) {
+      // A seamless one is marked after its pictures, which touch each other
+      // and would paint over a ring drawn here.
+      if (c && !gallery?.masonry) {
         const h = c.h + (gallery && gallery.captionH > 0 ? gallery.captionH : 0);
         ctx.strokeStyle = theme.selection;
         this.strokeRing(ctx, { x: c.x, y: c.y, w: c.w, h }, RING_W_SELECTED);
@@ -3131,6 +3135,10 @@ export class Renderer {
         const tImg = prof ? performance.now() : 0;
         this.drawImage(p);
         this.drawGallery(theme, p, state.sheet);
+        if (n.style.gallery?.masonry && state.gallerySel?.nodeId === n.id) {
+          const c = this.imageSlots(p).cells[state.gallerySel.index];
+          if (c) this.drawTileSelection(ctx, theme, c);
+        }
         if (prof) prof.nodesImgMs += performance.now() - tImg;
         const tTxt = prof ? performance.now() : 0;
         const sx = n.style.textScaleX ?? 1;
@@ -3212,6 +3220,9 @@ export class Renderer {
   /** V3: does this topic cast a shadow at all? Map topics and canvases do;
    *  items inside a canvas (diagrams) and text-only shapes do not. */
   private castsShadow(n: MindNode, sheet: Sheet, shape: string): boolean {
+    // A seamless gallery without a frame has no box to cast one: the shadow
+    // would show as a grey slab under its shorter columns.
+    if (n.style.gallery?.masonry && n.style.fill === "transparent") return false;
     if (shape === "none" || shape === "underline") return false;
     if (!n.style.freeform && freeformOwner(sheet, n.id)) return false;
     // The diagram paper and containers nested in a canvas cast none: their
@@ -3559,7 +3570,7 @@ export class Renderer {
    * suppress it.
    */
   private hasPictures(n: MindNode): boolean {
-    return !!(n.style.image || n.style.imageBottom || n.style.imageLeft || n.style.imageRight || n.style.gallery?.items.length);
+    return !!(n.style.image || n.style.imageBottom || n.style.imageLeft || n.style.imageRight || n.style.gallery?.items.length || n.style.gallery?.masonry);
   }
 
   /** The hint, drawn faint and centred. Not cached: an empty topic is rare and
@@ -3732,6 +3743,7 @@ export class Renderer {
     const { cells, gallery } = this.imageSlots(p);
     if (!gallery) return;
     const ctx = this.ctx;
+    if (gallery.masonry && cells.length === 0) this.drawEmptyMasonry(theme, p);
     for (let i = 0; i < cells.length; i++) {
       const c = cells[i];
       if (gallery.chart) {
@@ -3760,7 +3772,8 @@ export class Renderer {
         continue;
       }
       if (c.crop) {
-        this.paintSlot(p, c.id, c.pic.w, c.pic.h, c.pic.x, c.pic.y, c.crop);
+        const r = gallery.masonry ? this.onDevicePixels(c.pic) : c.pic;
+        this.paintSlot(p, c.id, r.w, r.h, r.x, r.y, c.crop);
       } else {
         // The card is missing (a document opened without its assets). The cell
         // keeps its space — the layout already paid for it — and says so,
@@ -3788,6 +3801,69 @@ export class Renderer {
       const lines = captionLines(c.caption, c.w, (s) => ctx.measureText(s).width);
       for (let i = 0; i < lines.length; i++) {
         ctx.fillText(lines[i], c.x + c.w / 2, c.captionY + i * GALLERY_CAPTION_LINE_H);
+      }
+    }
+    ctx.restore();
+  }
+
+  /**
+   * A rect with its edges moved to whole device pixels. Two pictures that
+   * share an edge inside a pixel each cover part of it, and the background
+   * shows through as a hairline; on a pixel boundary they simply meet.
+   */
+  private onDevicePixels(r: { x: number; y: number; w: number; h: number }): { x: number; y: number; w: number; h: number } {
+    const m = typeof this.ctx.getTransform === "function" ? this.ctx.getTransform() : null;
+    if (!m || m.b || m.c || !(m.a > 0) || !(m.d > 0)) return r;
+    const sx = (v: number): number => (Math.round(v * m.a + m.e) - m.e) / m.a;
+    const sy = (v: number): number => (Math.round(v * m.d + m.f) - m.f) / m.d;
+    const x = sx(r.x);
+    const y = sy(r.y);
+    return { x, y, w: sx(r.x + r.w) - x, h: sy(r.y + r.h) - y };
+  }
+
+  /** The four empty columns of a seamless gallery with no pictures yet. */
+  private drawEmptyMasonry(theme: RenderTheme, p: Placed): void {
+    const { gallery, grid } = this.imageSlots(p);
+    if (!gallery) return;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.fillStyle = theme.textMuted;
+    for (let c = 0; c < gallery.cols; c++) {
+      ctx.globalAlpha = c % 2 ? 0.08 : 0.14;
+      ctx.fillRect(grid.x + c * gallery.cellW, grid.y, gallery.cellW, gallery.h);
+    }
+    ctx.globalAlpha = 1;
+    ctx.font = `13px ${FONT_STACK}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("Drop pictures here", grid.x + gallery.w / 2, grid.y + gallery.h / 2, gallery.w);
+    ctx.restore();
+  }
+
+  /** The selected picture of a seamless gallery: a frame inside its own edges,
+   *  with a grip on each side and corner that can be dragged. */
+  private drawTileSelection(ctx: CanvasRenderingContext2D, theme: RenderTheme, c: { x: number; y: number; w: number; h: number }): void {
+    const k = 1 / Math.max(0.01, this.curScale);
+    ctx.save();
+    this.setDash(ctx, []);
+    ctx.lineWidth = 4 * k;
+    ctx.strokeStyle = "#ffffff";
+    ctx.strokeRect(c.x + 2 * k, c.y + 2 * k, c.w - 4 * k, c.h - 4 * k);
+    ctx.lineWidth = 2.5 * k;
+    ctx.strokeStyle = theme.selection;
+    ctx.strokeRect(c.x + 1.25 * k, c.y + 1.25 * k, c.w - 2.5 * k, c.h - 2.5 * k);
+    if (Math.min(c.w, c.h) > 36 * k) {
+      const s = 8 * k;
+      ctx.lineWidth = 1.5 * k;
+      ctx.fillStyle = "#ffffff";
+      for (const fx of [0, 0.5, 1]) {
+        for (const fy of [0, 0.5, 1]) {
+          if (fx === 0.5 && fy === 0.5) continue;
+          const x = c.x + fx * (c.w - s);
+          const y = c.y + fy * (c.h - s);
+          ctx.fillRect(x, y, s, s);
+          ctx.strokeRect(x, y, s, s);
+        }
       }
     }
     ctx.restore();
@@ -5286,6 +5362,7 @@ export class Renderer {
         imageSel: null,
         marqueeSel: null,
         ghostImage: null,
+        gallerySel: null,
         galleryDrop: null,
       });
       if (placed.node.style.freeform) this.drawInk(THEMES[state.themeName], placed, state);
@@ -5352,7 +5429,7 @@ export class Renderer {
     if (!target) return;
     const p = this.placedNodes(state).find((q) => q.node.id === target.nodeId);
     if (!p) return;
-    const { cells, gallery } = positionedImageSlots(p, p.node, this.resolveImage);
+    const { cells, gallery, grid } = positionedImageSlots(p, p.node, this.resolveImage);
     const ctx = this.ctx;
     ctx.save();
     ctx.strokeStyle = theme.dropIndicator;
@@ -5369,6 +5446,23 @@ export class Renderer {
       // A chart drop lands IN a slot, not between two: ring that slot.
       const c = cells[Math.max(0, Math.min(cells.length - 1, target.index))];
       ctx.strokeRect(c.x - 2, c.y - 2, c.w + 4, c.h + gallery.captionH + 4);
+      ctx.restore();
+      return;
+    }
+    if (gallery.masonry && target.line) {
+      // Between two pictures of one column: a bar across that column, white
+      // underneath so it shows on any picture.
+      const u = gallery.cellW;
+      const k = 1 / Math.max(0.01, state.camera.scale);
+      const { x, y, w } = target.line;
+      for (const [style, width] of [["#ffffff", 8], [theme.dropIndicator, 4]] as const) {
+        ctx.strokeStyle = style;
+        ctx.lineWidth = width * k;
+        ctx.beginPath();
+        ctx.moveTo(grid.x + x * u, grid.y + y * u);
+        ctx.lineTo(grid.x + (x + w) * u, grid.y + y * u);
+        ctx.stroke();
+      }
       ctx.restore();
       return;
     }
@@ -5644,6 +5738,16 @@ export class Renderer {
     const p = this.placedNodes(state).find((q) => q.node.id === nodeId);
     if (!p) return [];
     return this.imageSlots(p).cells.map((c) => ({ x: c.x, y: c.y, w: c.w, h: c.h }));
+  }
+
+  /** A world point in the columns of a seamless gallery: 0..4 across, and down
+   *  in column widths. Null when the topic is not one. */
+  masonryPoint(state: RenderState, nodeId: string, worldX: number, worldY: number): { x: number; y: number; colW: number } | null {
+    const p = this.placedNodes(state).find((q) => q.node.id === nodeId);
+    if (!p?.node.style.gallery?.masonry) return null;
+    const { grid, gallery } = this.imageSlots(p);
+    if (!gallery) return null;
+    return { x: (worldX - grid.x) / gallery.cellW, y: (worldY - grid.y) / gallery.cellW, colW: gallery.cellW };
   }
 
   /**

@@ -40,6 +40,7 @@ import { aiExpandClipText } from "./aiTreePrompts";
 import { isEmptyRuns, nodeRuns, normalizeRuns, plainToRuns, runsEqual, runsToPlain, trimRuns } from "../core/text";
 import { imageResolver, applyLayout, layoutSheet, LEVEL_GAP, LEVEL_GAP_ROOT, SIBLING_GAP, SIBLING_GAP_ROOT } from "../layout/mindmap";
 import { groupBoxes, type Box } from "../layout/groups";
+import { insertTiles, moveTile, neighborTile, removeTile, resetTile, withoutTile } from "../layout/masonry";
 import { CHART_COLS, CHART_MAX_SIDE, CHART_ROWS, createCanvasTextMeasurer, fixedBoxWidthFor, galleryExtent, isFixedShapeBox, measureNode, MAX_IMAGE_W, MIN_TOPIC_W, minTopicWidth, type TextMeasurer } from "../layout/measure";
 import { centerOn, fitBounds, panBy, screenToWorld, zoomAt, type Camera } from "../render/viewport";
 import { asGridPattern, asThemeName, isThemeDependentColor, THEME_ORDER, THEMES, type GridPattern, type ThemeName } from "../render/theme";
@@ -2407,9 +2408,9 @@ export class EditorStore {
     if (!sel) return;
     const node = this.model.node(sel.nodeId);
     const ext = node ? galleryExtent(node) : null;
-    if (!ext) return;
+    if (!node || !ext) return;
     const step = dir === "left" ? -1 : dir === "right" ? 1 : dir === "up" ? -ext.cols : ext.cols;
-    const next = sel.index + step;
+    const next = ext.masonry ? neighborTile(node.style.gallery!.items, sel.index, dir) ?? -1 : sel.index + step;
     if (next < 0 || next >= ext.count) return;
     trace.mark("ui", "ui:selection", { galleryCell: true, index: next });
     this.state.gallerySel = { nodeId: sel.nodeId, index: next };
@@ -3990,7 +3991,7 @@ export class EditorStore {
    * explicit and the state is transient (it lasts until the first image, or
    * until the user deletes the topic).
    */
-  createGalleryTopic(parentId?: string): void {
+  createGalleryTopic(parentId?: string, opts: { masonry?: boolean } = {}): void {
     const parent = parentId ? this.model.node(parentId) : this.selectionNode ?? this.model.rootNode;
     if (!parent) return;
     const type: NodeType = parent.type === "central" ? "main" : "subtopic";
@@ -4003,7 +4004,9 @@ export class EditorStore {
       index: parent.childrenIds.length,
       title: "",
       titleRuns: [],
-      style: { gallery: { items: [] } },
+      // No frame of its own for the seamless one: a branch colour would show
+      // under its shorter columns.
+      style: opts.masonry ? { gallery: { items: [], masonry: true }, fill: "transparent", borderStyle: "none" } : { gallery: { items: [] } },
       position,
     })]);
     this.settleLayoutNow();
@@ -6049,11 +6052,23 @@ export class EditorStore {
     // Chart-ness is decided once, at creation, and every rewrite carries it:
     // the callers rebuild the gallery object from its knobs, and a flag they
     // do not know about would otherwise be dropped by the first edit.
-    const chart = this.model.node(nodeId)?.style.gallery?.chart;
-    this.setNodeStyle(nodeId, { gallery: items.length > 0 ? { items, cellW, cols, aspect, ...(chart ? { chart } : {}) } : undefined });
+    const { chart, masonry } = this.model.node(nodeId)?.style.gallery ?? {};
+    const gallery = masonry ? { items: this.withRatios(items), cellW, cols, aspect, masonry }
+      : items.length > 0 ? { items, cellW, cols, aspect, ...(chart ? { chart } : {}) } : undefined;
+    this.setNodeStyle(nodeId, { gallery });
     // Same reason as setNodeImage: the grid changes the box, and without this
     // the pictures appear and the topic grows around them a frame later.
     this.settleLayoutNow();
+  }
+
+  /** A seamless gallery lays out from the pictures' own proportions, so every
+   *  cell entering one gets them from its attachment card. */
+  private withRatios(items: GalleryItem[]): GalleryItem[] {
+    return items.map((it) => {
+      if (it.ratio) return it;
+      const card = this.sheet.attachments.find((a) => a.id === it.id);
+      return card?.w && card.h ? { ...it, ratio: card.w / card.h } : it;
+    });
   }
 
   /** A mutable copy of the node's cells, or an empty list. */
@@ -6073,6 +6088,7 @@ export class EditorStore {
   async addGalleryImageFiles(
     nodeId: string,
     files: (Blob & { name?: string })[],
+    tile?: { before: number; col?: number },
   ): Promise<{ added: number; failed: number; reason?: string }> {
     if (!this.model.node(nodeId)) return { added: 0, failed: 0 };
     if (this.model.node(nodeId)?.style.gallery?.chart) return this.fillChartSlots(nodeId, files);
@@ -6096,7 +6112,8 @@ export class EditorStore {
     }
     if (added > 0) {
       const g = this.model.node(nodeId)?.style.gallery;
-      this.putGallery(nodeId, items, g?.cellW, g?.cols, g?.aspect);
+      const all = g?.masonry && tile ? insertTiles(this.galleryItems(nodeId), items.slice(-added), tile.before, tile.col).items : items;
+      this.putGallery(nodeId, all, g?.cellW, g?.cols, g?.aspect);
       trace.applied("gallery:add", { added, failed });
     }
     this.notify();
@@ -6155,7 +6172,7 @@ export class EditorStore {
    * `deleteSelectedImage` follows for the edge slots.
    */
   removeGalleryItem(nodeId: string, index: number): void {
-    const items = this.galleryItems(nodeId);
+    let items = this.galleryItems(nodeId);
     if (index < 0 || index >= items.length) return;
     const g = this.model.node(nodeId)?.style.gallery;
     if (g?.chart) {
@@ -6167,7 +6184,8 @@ export class EditorStore {
       if (it.id) items[index] = it.caption ? { id: "", caption: it.caption, ...note } : { id: "", ...note };
       else if (it.caption) items[index] = { id: "", ...note };
       else return;
-    } else items.splice(index, 1);
+    } else if (g?.masonry) items = removeTile(items, index);
+    else items.splice(index, 1);
     this.putGallery(nodeId, items, g?.cellW, g?.cols, g?.aspect);
     this.notify();
   }
@@ -6369,7 +6387,7 @@ export class EditorStore {
     raw: WebItem,
     target:
       | { kind: "chart"; nodeId: string; index: number }
-      | { kind: "gallery"; nodeId: string; at: number }
+      | { kind: "gallery"; nodeId: string; at: number; col?: number }
       | { kind: "freeform"; nodeId: string; x: number; y: number }
       | { kind: "topic"; nodeId: string; side: ImageSlot }
       | { kind: "canvas"; x: number; y: number },
@@ -6414,7 +6432,7 @@ export class EditorStore {
     }
     if (!file) return fail(item.imageUrl ? "Could not load the picture" : "This result has no picture");
     if (target.kind === "gallery") {
-      const res = await this.addGalleryImageFilesAt(target.nodeId, [file], target.at);
+      const res = await this.addGalleryImageFilesAt(target.nodeId, [file], target.at, target.col);
       return res.added > 0 ? { ok: true } : fail(res.reason ?? "Could not import the picture");
     }
     if (target.kind === "freeform") {
@@ -6501,11 +6519,11 @@ export class EditorStore {
    * where the dragged picture came from — a swap — so nothing is ever lost
    * to a drop. Both writes are ONE batch: one Ctrl+Z undoes the move.
    */
-  private moveChartCell(fromNodeId: string, fromIndex: number, toNodeId: string, toIndex: number): void {
+  private moveChartCell(fromNodeId: string, fromIndex: number, toNodeId: string, toIndex: number, toCol?: number): void {
     const from = this.model.node(fromNodeId);
     const to = this.model.node(toNodeId);
     if (!from || !to) return;
-    const fromItems = this.galleryItems(fromNodeId);
+    let fromItems = this.galleryItems(fromNodeId);
     const moved = fromItems[fromIndex];
     if (!moved?.id) return void trace.ignored("chart:move", "empty slot");
     const fromChart = !!from.style.gallery?.chart;
@@ -6515,13 +6533,13 @@ export class EditorStore {
       if (toIndex !== fromIndex && toIndex >= 0 && toIndex < fromItems.length) this.moveGalleryItem(fromNodeId, fromIndex, toIndex);
       return;
     }
-    const toItems = this.galleryItems(toNodeId);
+    let toItems = this.galleryItems(toNodeId);
     // A note travels with its box. Between two charts the boxes simply swap,
     // notes included, and each moved note is re-pointed at its new chart
     // (`Style.chartNote`) in the same batch. A plain gallery cannot hold a
     // note, so a box leaving a chart for one leaves its note on the slot.
     const card = (it: GalleryItem, noteId?: string): GalleryItem => {
-      const { noteId: _drop, ...rest } = it;
+      const { noteId: _drop, ...rest } = withoutTile(it);
       return noteId ? { ...rest, noteId } : rest;
     };
     const rehome: { noteId: string; chartId: string }[] = [];
@@ -6538,11 +6556,17 @@ export class EditorStore {
         const k = Math.max(0, Math.min(toItems.length - 1, toIndex));
         displaced = toItems[k].id ? card(toItems[k]) : null;
         toItems[k] = card(moved, toItems[k].noteId);
+      } else if (to.style.gallery?.masonry) {
+        toItems = insertTiles(toItems, [card(moved)], toIndex, toCol).items;
       } else {
         toItems.splice(Math.max(0, Math.min(toItems.length, toIndex)), 0, card(moved));
       }
       if (fromChart) fromItems[fromIndex] = card(displaced ?? { id: "" }, fromItems[fromIndex].noteId);
-      else if (displaced) fromItems[fromIndex] = displaced;
+      else if (displaced) {
+        // Swapped back into a seamless gallery, it takes the same place.
+        const { col, span } = moved;
+        fromItems[fromIndex] = from.style.gallery?.masonry ? { ...displaced, col, span } : displaced;
+      } else if (from.style.gallery?.masonry) fromItems = removeTile(fromItems, fromIndex);
       else fromItems.splice(fromIndex, 1);
     }
 
@@ -6550,7 +6574,8 @@ export class EditorStore {
       const gal = base.gallery;
       return {
         ...base,
-        gallery: items.length > 0 ? { items, cellW: gal?.cellW, cols: gal?.cols, aspect: gal?.aspect, ...(gal?.chart ? { chart: true } : {}) } : undefined,
+        gallery: gal?.masonry ? { ...gal, items: this.withRatios(items) }
+          : items.length > 0 ? { items, cellW: gal?.cellW, cols: gal?.cols, aspect: gal?.aspect, ...(gal?.chart ? { chart: true } : {}) } : undefined,
       };
     };
     this.execOps([
@@ -6607,16 +6632,26 @@ export class EditorStore {
    * face onto a plain topic to start a new tier is worth more than the
    * protection of refusing it, and it is one undo away.
    */
-  moveGalleryCellTo(fromNodeId: string, fromIndex: number, toNodeId: string, toIndex: number): void {
+  moveGalleryCellTo(fromNodeId: string, fromIndex: number, toNodeId: string, toIndex: number, toCol?: number): void {
     const from = this.model.node(fromNodeId);
     const to = this.model.node(toNodeId);
     if (!from || !to) return;
     if (from.style.gallery?.chart || to.style.gallery?.chart) {
-      this.moveChartCell(fromNodeId, fromIndex, toNodeId, toIndex);
+      this.moveChartCell(fromNodeId, fromIndex, toNodeId, toIndex, toCol);
       return;
     }
-    const fromItems = this.galleryItems(fromNodeId);
+    let fromItems = this.galleryItems(fromNodeId);
     if (fromIndex < 0 || fromIndex >= fromItems.length) return;
+
+    if (fromNodeId === toNodeId && from.style.gallery?.masonry) {
+      // `toIndex` is the picture the drop goes before, `toCol` its column.
+      if (toIndex === fromIndex) return void trace.ignored("gallery:move-tile", "dropped where it was", { nodeId: fromNodeId });
+      const next = moveTile(fromItems, fromIndex, toIndex, toCol ?? 0);
+      this.state.gallerySel = { nodeId: fromNodeId, index: next.index };
+      this.keepInView(fromNodeId, () => this.setGalleryItems(fromNodeId, next.items));
+      trace.applied("gallery:move-tile", { nodeId: fromNodeId, fromIndex, index: next.index, col: toCol ?? 0 });
+      return;
+    }
 
     if (fromNodeId === toNodeId) {
       // Same row: the insertion index counts the gaps BEFORE the removal, so
@@ -6626,19 +6661,22 @@ export class EditorStore {
       return;
     }
 
-    const [moved] = fromItems.splice(fromIndex, 1);
-    const toItems = this.galleryItems(toNodeId);
-    toItems.splice(Math.max(0, Math.min(toItems.length, toIndex)), 0, moved);
+    const moved = withoutTile(fromItems[fromIndex]);
+    if (from.style.gallery?.masonry) fromItems = removeTile(fromItems, fromIndex);
+    else fromItems.splice(fromIndex, 1);
+    let toItems = this.galleryItems(toNodeId);
+    if (to.style.gallery?.masonry) toItems = insertTiles(toItems, [moved], toIndex, toCol).items;
+    else toItems.splice(Math.max(0, Math.min(toItems.length, toIndex)), 0, moved);
 
     const fromGal = from.style.gallery;
     const toGal = to.style.gallery;
     const styleFor = (
       items: GalleryItem[],
-      gal: { cellW?: number; cols?: number; aspect?: number } | undefined,
+      gal: Style["gallery"],
       base: Style,
     ): Style => ({
       ...base,
-      gallery: items.length > 0 ? { items, cellW: gal?.cellW, cols: gal?.cols, aspect: gal?.aspect } : undefined,
+      gallery: gal?.masonry ? { ...gal, items: this.withRatios(items) } : items.length > 0 ? { items, cellW: gal?.cellW, cols: gal?.cols, aspect: gal?.aspect } : undefined,
     });
 
     this.execOps([
@@ -6670,7 +6708,11 @@ export class EditorStore {
     nodeId: string,
     files: (Blob & { name?: string })[],
     at?: number,
+    col?: number,
   ): Promise<{ added: number; failed: number; reason?: string }> {
+    if (this.model.node(nodeId)?.style.gallery?.masonry) {
+      return this.addGalleryImageFiles(nodeId, files, at === undefined ? undefined : { before: at, col });
+    }
     // On a chart `at` is the SLOT under the cursor, not a gap between cells.
     if (this.model.node(nodeId)?.style.gallery?.chart) return this.fillChartSlots(nodeId, files, at);
     const before = this.galleryItems(nodeId).length;
@@ -6697,6 +6739,66 @@ export class EditorStore {
       "aspect" in patch ? patch.aspect : g.aspect,
     );
     this.notify();
+  }
+
+  // -------------------------------------------------------------------------
+  // Seamless galleries (`Style.gallery.masonry`)
+  // -------------------------------------------------------------------------
+
+  private setGalleryItems(nodeId: string, items: GalleryItem[]): void {
+    const g = this.model.node(nodeId)?.style.gallery;
+    if (g) this.putGallery(nodeId, items, g.cellW, g.cols, g.aspect);
+  }
+
+  /**
+   * Run an edit that changes a topic's height and move the view with it. The
+   * layout re-centres a topic that grew, which would slide the picture the
+   * user has just let go of out from under the pointer.
+   */
+  private keepInView(nodeId: string, edit: () => void): void {
+    const before = this.model.node(nodeId)?.position;
+    const at = before && { x: before.x, y: before.y };
+    edit();
+    const now = this.model.node(nodeId)?.position;
+    if (!at || !now || (at.x === now.x && at.y === now.y)) return;
+    const { camera } = this.state;
+    this.state.camera = { ...camera, x: camera.x + now.x - at.x, y: camera.y + now.y - at.y };
+    this.notify();
+  }
+
+  /** Switch a gallery between the captioned grid and the seamless columns. */
+  setGalleryMasonry(nodeId: string, on: boolean): void {
+    const g = this.model.node(nodeId)?.style.gallery;
+    if (!g || g.chart || !!g.masonry === on) return;
+    // The two modes have their own default widths, so neither keeps the other's.
+    this.setNodeStyle(nodeId, { gallery: on ? { items: this.withRatios(g.items), masonry: true } : { items: g.items.map(withoutTile) } });
+    this.settleLayoutNow();
+    trace.applied("gallery:masonry", { nodeId, on });
+  }
+
+  /** Live resize of one picture: shown, not yet in the history. */
+  setGalleryTileDraft(nodeId: string, items: GalleryItem[], index: number): void {
+    const node = this.model.node(nodeId);
+    const g = node?.style.gallery;
+    if (!node || !g) return;
+    if (this.imageResizeState?.nodeId !== nodeId) this.beginImageResize(nodeId);
+    node.style = { ...node.style, gallery: { ...g, items } };
+    // Reordering the list must not move the selection to another picture.
+    this.state.gallerySel = { nodeId, index };
+    this.notify();
+  }
+
+  /** The resize is released: one undo step. */
+  commitGalleryTile(nodeId: string): void {
+    this.keepInView(nodeId, () => this.commitImageResize());
+  }
+
+  /** Give a resized picture its own proportions back, uncropped. */
+  resetGalleryTile(nodeId: string, index: number): void {
+    const items = this.model.node(nodeId)?.style.gallery?.items;
+    if (items?.[index]?.tall === undefined) return void trace.ignored("gallery:reset-tile", "already in its own shape", { nodeId, index });
+    this.keepInView(nodeId, () => this.setGalleryItems(nodeId, resetTile(items, index)));
+    trace.applied("gallery:reset-tile", { nodeId, index });
   }
 
   /**

@@ -37,6 +37,7 @@ Any topic of a mind map can be more than a line of text. Right-click it to add:
 | Freeform canvas | A small whiteboard inside the map: free text, pictures, shapes and handwriting, with its own note. |
 | Code | A syntax-highlighted, read-only code block. Paste source into it; the language is detected. |
 | Gallery | A grid of pictures with captions. Drop or paste images into it. |
+| Seamless gallery | Four equal columns of pictures with no space between them. Drag a picture to move it, drag an edge or corner to resize it. |
 | Chart | A fixed rows × columns board of picture slots (albums, films, books…), with titles and per-slot notes. The web search panel finds covers to drag in. |
 | AI diagram | Ask any AI chat for a draw.io diagram and import its answer as a freeform canvas. |
 

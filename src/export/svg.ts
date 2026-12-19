@@ -650,7 +650,7 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
         } else if (c.id) imagesMissing++;
       } else if (uri) {
         parts.push(
-          `<image x="${n3(c.x)}" y="${n3(c.y)}" width="${n3(c.w)}" height="${n3(c.h)}" href="${uri}" preserveAspectRatio="xMidYMid slice"/>`
+          `<image x="${n3(c.x)}" y="${n3(c.y)}" width="${n3(c.w + (c.bleed?.r ?? 0))}" height="${n3(c.h + (c.bleed?.b ?? 0))}" href="${uri}" preserveAspectRatio="xMidYMid slice"/>`
         );
         images++;
       } else {

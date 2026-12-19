@@ -139,6 +139,17 @@ export interface GalleryItem {
    * dangling id is simply "no note".
    */
   noteId?: string;
+  /**
+   * Seamless gallery only (`gallery.masonry`, see layout/masonry.ts). `ratio`
+   * is the picture's own width ÷ height, kept here so the layout needs nothing
+   * but the node. `col` is the column it sits in, `span` how many columns it
+   * covers, and `tall` the height the user gave it, in column widths (absent =
+   * the picture's own proportions).
+   */
+  ratio?: number;
+  col?: number;
+  span?: number;
+  tall?: number;
 }
 
 /**
@@ -386,6 +397,12 @@ export interface Style {
      * band, filled or not.
      */
     chart?: boolean;
+    /**
+     * SEAMLESS mode: four columns of one fixed width (`cellW`), no gap, every
+     * picture at its own proportions. Captions are kept but not drawn. Like a
+     * chart, it stays a gallery when its last picture goes.
+     */
+    masonry?: boolean;
   };
   /**
    * The quizzes attached to this topic (see `QuizInfo`). Nothing renders them:

@@ -10,6 +10,7 @@ import { makeOp, type Op } from "../core/ops";
 import { runExportNodeImage } from "../editor/exportBridge";
 import { plainToRuns } from "../core/text";
 import { chartSlotNote } from "../core/chartNotes";
+import { MASONRY_COL_W } from "../layout/masonry";
 import { CHART_CELL_W, GALLERY_ASPECT, GALLERY_CELL_W, GALLERY_COLS, MAX_IMAGE_W } from "../layout/measure";
 import { InkControls } from "./InkControls";
 import { freeformOwner, isBarePicture, isFreeTransform } from "../core/freeform";
@@ -569,6 +570,7 @@ function GallerySection({ nodeId }: { nodeId: string }): JSX.Element {
   const gallery = node?.style.gallery;
   const items = gallery?.items ?? [];
   const chart = !!gallery?.chart;
+  const masonry = !!gallery?.masonry;
   const shape = chart ? store.chartShape(nodeId) : null;
   const gallerySel = store.getSnapshot().gallerySel;
   // The slot's note is a floating topic of its own, open while its slot is
@@ -576,7 +578,7 @@ function GallerySection({ nodeId }: { nodeId: string }): JSX.Element {
   // same place the slot is edited, without first finding the note on canvas.
   const slotNote = chart && gallerySel?.nodeId === nodeId ? chartSlotNote(store.sheet, nodeId, gallerySel.index) : null;
   const filled = chart ? items.filter((it) => it.id).length : items.length;
-  const defaultCellW = chart ? CHART_CELL_W : GALLERY_CELL_W;
+  const defaultCellW = chart ? CHART_CELL_W : masonry ? MASONRY_COL_W : GALLERY_CELL_W;
   // The cell selected on the canvas, so its row here says so: the ring out
   // there and the row in here are one selection seen twice, and a user who
   // clicked a picture should not have to count cells to find its caption.
@@ -601,6 +603,7 @@ function GallerySection({ nodeId }: { nodeId: string }): JSX.Element {
         data-help-more={
           chart
             ? "A board of slots, each with a title under it. Select a slot and paste (Ctrl+V) or drop a picture into it; drag a picture onto another slot to swap them. Grow it with + row / + column."
+            : masonry ? "Four equal columns with no space between the pictures. Drag a picture to move it, drag an edge or corner to resize it (widths snap to whole columns, Shift keeps its shape). Double-click a picture to undo its crop."
             : "Fills the topic with a grid of captioned pictures — a tier-list row, a mood board, a cast list. The title stays above the grid."
         }
       >
@@ -615,6 +618,20 @@ function GallerySection({ nodeId }: { nodeId: string }): JSX.Element {
           <button className="btn tiny" title="Add a column on the right" onClick={() => store.resizeChart(nodeId, 0, 1)}>+ col</button>
           <button className="btn tiny" title="Remove the bottom row" disabled={shape.rows <= 1} onClick={() => store.resizeChart(nodeId, -1, 0)}>− row</button>
           <button className="btn tiny" title="Remove the right column" disabled={shape.cols <= 1} onClick={() => store.resizeChart(nodeId, 0, -1)}>− col</button>
+        </div>
+      )}
+
+      {gallery && !chart && (
+        <div className="field">
+          <span>Layout</span>
+          <select
+            value={masonry ? "seamless" : "grid"}
+            onChange={(e) => store.setGalleryMasonry(nodeId, e.target.value === "seamless")}
+            title="Grid: equal cells with captions. Seamless: four columns, no gaps, each picture in its own shape"
+          >
+            <option value="grid">Grid</option>
+            <option value="seamless">Seamless, 4 columns</option>
+          </select>
         </div>
       )}
 
@@ -662,23 +679,31 @@ function GallerySection({ nodeId }: { nodeId: string }): JSX.Element {
       {note && <p className="muted">{note}</p>}
 
       {items.length === 0 ? (
-        <p className="muted">No pictures yet. Added images fill the body of the topic as a grid, each captioned with its file name.</p>
+        <p className="muted">{masonry ? "No pictures yet. Add some here, or drop files onto the gallery." : "No pictures yet. Added images fill the body of the topic as a grid, each captioned with its file name."}</p>
       ) : (
         <>
           <div className="field">
-            <span>Cell size</span>
+            <span>{masonry ? "Column width" : "Cell size"}</span>
             <input
               type="range"
-              min={24}
-              max={200}
+              min={masonry ? 60 : 24}
+              max={masonry ? 400 : 200}
               step={4}
               value={gallery?.cellW ?? defaultCellW}
               onChange={(e) => store.setGalleryLayout(nodeId, { cellW: Number(e.target.value) })}
-              title={chart ? "Side of one slot — each picture is shown whole inside it" : "Side of one cell — the pictures are cropped square to fill it"}
+              title={masonry ? "Width of each of the four columns; the pictures scale with it" : chart ? "Side of one slot — each picture is shown whole inside it" : "Side of one cell — the pictures are cropped square to fill it"}
             />
             <span className="muted">{gallery?.cellW ?? defaultCellW}px</span>
           </div>
-          <div className="field">
+          {masonry && sel?.nodeId === nodeId && (
+            <div className="field">
+              <span>Picture</span>
+              <button className="btn small" disabled={items[sel.index]?.tall === undefined} onClick={() => store.resetGalleryTile(nodeId, sel.index)} title="Show the selected picture uncropped again (or double-click it)">
+                Original shape
+              </button>
+            </div>
+          )}
+          {!masonry && <div className="field">
             <span>Cell shape</span>
             <select
               value={String(gallery?.aspect ?? GALLERY_ASPECT)}
@@ -691,8 +716,8 @@ function GallerySection({ nodeId }: { nodeId: string }): JSX.Element {
                 </option>
               ))}
             </select>
-          </div>
-          {!chart && <div className="field">
+          </div>}
+          {!chart && !masonry && <div className="field">
             <span>Columns</span>
             <input
               type="number"

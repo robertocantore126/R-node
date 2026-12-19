@@ -982,7 +982,7 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
       if (!name || !c.crop) continue;
       // `pic` is the painted rect: the cell itself for a gallery (cover), the
       // letterboxed rect inside it for a chart (contain, crop = whole source).
-      const r = c.pic;
+      const r = { ...c.pic, w: c.pic.w + (c.bleed?.r ?? 0), h: c.pic.h + (c.bleed?.b ?? 0) };
       const fullW = r.w / c.crop.sw;
       const fullH = r.h / c.crop.sh;
       const imgX = r.x - c.crop.sx * fullW;

@@ -197,6 +197,9 @@ export function NodeContextMenu({ menu, onClose }: Props): JSX.Element {
       <button role="menuitem" onClick={act(() => store.createGalleryTopic(node.id))}>
         New gallery topic
       </button>
+      <button role="menuitem" title="Four equal columns of pictures with no space between them; drag to move, drag an edge to resize" onClick={act(() => store.createGalleryTopic(node.id, { masonry: true }))}>
+        New seamless gallery topic
+      </button>
       {!node.style.code && !node.style.gallery && !node.style.freeform && !node.style.shapeParts && <>
         <div className="ctx-sep" />
         <div className="ctx-size-row" role="group" aria-label="Topic size">
