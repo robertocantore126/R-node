@@ -457,12 +457,16 @@ export class Renderer {
    * past it, half-octave steps decoded from the original — a full octave
    * could decode four times the pixels needed — never wider than the source
    * has pixels, nor past the area cap.
+   *
+   * The levels are capped on their LONG side, so a portrait's are narrower
+   * than their name says (2:3: `small` is 171px wide, `large` 683): the level
+   * is the first one really as wide as the bucket, or they came out soft.
    */
   private imageDecodeSize(imageId: string, neededPx: number): { bucket: number; level: AssetLevel } {
     const need = Math.max(1, neededPx);
+    const nat = this.resolveImage?.(imageId);
     let bucket = 2 ** Math.ceil(Math.log2(need));
     if (bucket > this.IMAGE_BUCKET_MAX) {
-      const nat = this.resolveImage?.(imageId);
       bucket = this.IMAGE_BUCKET_MAX;
       if (nat && nat.w > 0 && nat.h > 0) {
         const step = Math.round(2 ** (Math.ceil(Math.log2(need) * 2) / 2));
@@ -472,7 +476,11 @@ export class Renderer {
       }
     }
     bucket = Math.max(this.IMAGE_BUCKET_MIN, bucket);
-    return { bucket, level: bucket <= 256 ? "small" : "large" };
+    if (!nat || !(nat.w > 0 && nat.h > 0)) return { bucket, level: bucket <= 256 ? "small" : "large" };
+    // 10% short is invisible, and spares near-square photos a full decode.
+    const enough = Math.min(bucket, nat.w) * 0.9;
+    const levelW = (longSide: number) => nat.w * Math.min(1, longSide / Math.max(nat.w, nat.h));
+    return { bucket, level: levelW(256) >= enough ? "small" : levelW(1024) >= enough ? "large" : "original" };
   }
   private assetStore: AssetStore;
   private onRepaint: (() => void) | null = null;

@@ -152,6 +152,18 @@ describe("image decode size", () => {
     expect(square.bucket * square.bucket).toBeLessThanOrEqual(8 * 1024 * 1024);
   });
 
+  it("picks the level by its real width: a portrait's are narrower than their name", () => {
+    const at = decoder({ w: 4000, h: 6000 }); // small is 171px wide, large 683
+    expect(at(100)).toEqual({ bucket: 128, level: "small" });
+    expect(at(200)).toEqual({ bucket: 256, level: "large" });
+    expect(at(500)).toEqual({ bucket: 512, level: "large" });
+    expect(at(900)).toEqual({ bucket: 1024, level: "original" });
+    // A hair taller than square is not worth decoding the original for.
+    expect(decoder({ w: 4000, h: 4100 })(900)).toEqual({ bucket: 1024, level: "large" });
+    // Nothing wider exists: a small source is its own level.
+    expect(decoder({ w: 100, h: 200 })(200)).toEqual({ bucket: 256, level: "small" });
+  });
+
   it("stays on the large level when the image size is unknown", () => {
     expect(decoder(null)(3000)).toEqual({ bucket: 1024, level: "large" });
   });
