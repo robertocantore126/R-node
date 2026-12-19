@@ -537,7 +537,6 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
     parts.push(`<defs><pattern id="${pid}" patternUnits="userSpaceOnUse" x="${n3(p.x)}" y="${n3(p.y)}" width="20" height="20"><circle cx="10" cy="10" r="1.5" fill="${esc(gridInk(fill, 0.22))}"/></pattern></defs>`);
     parts.push(`<rect x="${n3(p.x)}" y="${n3(p.y)}" width="${n3(p.w)}" height="${n3(p.h)}" rx="12" fill="url(#${pid})"/>`);
     parts.push(`<rect x="${n3(p.x)}" y="${n3(p.y)}" width="${n3(p.w)}" height="${n3(p.h)}" rx="12" fill="none" stroke="${esc(stroke)}"/>`);
-    parts.push(`<text x="${n3(p.x + 14)}" y="${n3(p.y + FREEFORM_HEADER / 2)}" dominant-baseline="middle" font-size="13" font-weight="600" fill="#1a1a1a">${esc(p.node.title || "Freeform")}</text>`);
   }
   // Connectors first, then relationships, so every box paints over the line
   // that reaches it — the arrowheads sit at the borders and stay visible.

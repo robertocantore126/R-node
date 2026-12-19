@@ -761,7 +761,6 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
     const path=roundedPath(p.x,p.y,p.w,p.h,12,fr);
     cmds.push("q",opacityCommand(fill),`${rgb(fill)} rg`,path,"f",opacityCommand(p.node.style.stroke??theme.nodeBorder),`${rgb(p.node.style.stroke??theme.nodeBorder)} RG`,`${f((p.node.style.borderWidth??1)*fr.s)} w`,path,"S","Q");
     // No inner grid: the editor stopped drawing one inside canvases.
-    plainText(cmds,p.node.title||"Freeform",p.x+14,p.y+FREEFORM_HEADER/2+4.5,13,theme.text,fr,true,p.w-28);
     if(!p.node.childrenIds.length&&!inkStrokes(p.node.style).length) plainText(cmds,"Double-click to add text or a shape. Drop nodes, text or images here.",p.x+18,p.y+FREEFORM_HEADER+32.5,13,theme.textMuted,fr,false,p.w-36);
     ops+=12;
   };

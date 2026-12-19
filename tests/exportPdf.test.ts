@@ -82,19 +82,15 @@ describe("vector editor surfaces", () => {
     return { sheet, board, text };
   }
 
-  it("keeps freeform labels and inner text as PDF text, without page-sized images", async () => {
+  it("keeps freeform inner text as PDF text, and prints no canvas title, without page-sized images", async () => {
     const { sheet } = boardMap();
     const out = await sheetToPdf(sheet, { ...OPTS, theme: THEMES.light, grid: true });
     const content = (await pageStreams(out.blob)).join("\n");
     const bytes = new Uint8Array(await out.blob.arrayBuffer());
     const file = latin1(bytes);
-    expect(content).toContain("(Canvas title) Tj");
+    expect(content).not.toContain("(Canvas title) Tj");
     expect(content).toContain("(Independent text) Tj");
-    expect(content.match(/\(Canvas title\) Tj/g)).toHaveLength(1);
     expect(file).not.toContain("/Subtype /Image");
-    // The canvas has no inner grid any more (the editor dropped it): its box is
-    // the only path it strokes, so no segment ends on the 20-unit inner lattice.
-    expect(content).not.toMatch(/ l\nS\nQ\n\(Canvas title\)/);
   });
 
   it("draws a diagram's page as paper: no canvas frame, no \"Freeform\", no hint", async () => {

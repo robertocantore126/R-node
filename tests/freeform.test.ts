@@ -121,7 +121,8 @@ describe("freeform topic", () => {
     const out = await sheetToSvg(store.sheet, {background: "#ffffff", measurer:HEURISTIC_MEASURER, colorOf:()=>({fill:"#ffffff",text:"#000000"}), linkColorOf:()=>"#aaaaaa"});
     expect(out.report.coverage.relationships.emitted).toBe(1);
     expect(out.svg.indexOf('rx="12"')).toBeLessThan(out.svg.indexOf("First"));
-    expect(out.svg).toContain("Freeform</text>");
+    // The canvas itself shows no title.
+    expect(out.svg).not.toContain("Freeform</text>");
   });
   it("rejects cyclic containment", () => {
     const {store, board} = setup();

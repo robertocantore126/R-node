@@ -2402,14 +2402,12 @@ export class Renderer {
       }
     }
     ctx.stroke();
-    ctx.fillStyle = theme.text;
-    ctx.font = `600 13px ${FONT_STACK}`;
-    ctx.textAlign = "left"; ctx.textBaseline = "middle";
-    ctx.fillText(p.node.title || "Freeform", p.x + 14, p.y + FREEFORM_HEADER / 2, p.w - 28);
+    // No title on the paper: its top strip is only the handle that moves it.
     // The first pen stroke removes the hint as it is written, not when it ends.
     const written = inkStrokes(p.node.style).length > 0 || state?.inkDraft?.canvasId === p.node.id;
     if (p.node.childrenIds.length === 0 && !written) {
       ctx.fillStyle = theme.textMuted; ctx.font = `13px ${FONT_STACK}`;
+      ctx.textAlign = "left"; ctx.textBaseline = "middle";
       ctx.fillText("Double-click to add text or a shape. Drop nodes, text or images here.", p.x + 18, p.y + FREEFORM_HEADER + 28, p.w - 36);
     }
     // The same corner mark as a chart box that has a note.
