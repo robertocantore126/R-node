@@ -10,7 +10,8 @@
  * one's line.
  */
 import { groupLabel, type Group, type GroupShape, type Sheet } from "../core/types";
-import { GROUP_LABEL_H, GROUP_PAD } from "./measure";
+import { GROUP_LABEL_H, GROUP_PAD, imageResolver } from "./measure";
+import { withSideImages } from "./sideImages";
 
 /**
  * Whether a group is drawn (and can be clicked) right now. Ordinary groups
@@ -65,10 +66,14 @@ export function groupBoxes(sheet: Sheet, placed: Map<string, Box>): Map<string, 
   // group asks for it.
   covers.sort((a, b) => a.covered.size - b.covered.size);
   const out = new Map<string, GroupBox>();
+  let resolve: ReturnType<typeof imageResolver> | undefined;
   const done: { covered: Set<string>; occupied: Box }[] = [];
   for (const { g, covered } of covers) {
     let r: Box | null = null;
-    for (const id of covered) r = union(r, placed.get(id)!);
+    for (const id of covered) {
+      const box = placed.get(id)!, node = sheet.nodes[id];
+      r = union(r, node?.style.sideImages ? withSideImages(box, node, (resolve ??= imageResolver(sheet))) : box);
+    }
     if (!r) continue;
     for (const inner of done) {
       if (inner.covered.size > covered.size || inner.covered.size === 0) continue;

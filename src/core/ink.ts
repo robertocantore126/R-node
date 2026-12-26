@@ -1,5 +1,5 @@
 /**
- * Handwriting on a freeform canvas: the geometry every renderer shares.
+ * Handwriting on a freeform canvas or a map topic: the geometry every renderer shares.
  *
  * A stroke is a line of constant width. `inkPolyline` smooths its samples, and
  * the canvas, the SVG export and the PDF export all draw that same line with
@@ -11,6 +11,11 @@ import type { InkStroke, Style } from "./types";
 export const INK_MIN_WIDTH = 1;
 export const INK_MAX_WIDTH = 24;
 export const INK_DEFAULT_WIDTH = 2;
+/** The highlighter: wide and see-through, in every renderer alike. */
+export const INK_MARK_WIDTH = 14;
+export const INK_MARK_MAX_WIDTH = 48;
+export const INK_MARK_COLOR = "#facc15";
+export const INK_MARK_ALPHA = 0.42;
 
 /** The strokes of a canvas; anything malformed in a loaded file is skipped. */
 export function inkStrokes(style: Style): InkStroke[] {

@@ -1,12 +1,14 @@
 import { endpointFreeformOwner, FREEFORM_HEADER, freeformOwner, isBarePicture, isDiagramPage } from "../core/freeform";
 import { isOrbit } from "../core/orbit";
 import { diagramShapePath, isDiagramShape, svgPathData } from "../core/diagramShapes";
-import { inkPolyline, inkStrokes } from "../core/ink";
+import { INK_MARK_ALPHA, inkPolyline, inkStrokes } from "../core/ink";
 import { connectorRibbon } from "../layout/connectorRibbon";
 import { groupBoxes, type Box } from "../layout/groups";
 import { getVisualFlags } from "../render/visualFlags";
 import { gridInk } from "../render/theme";
-import { nodeImageIds } from "../core/ops";
+import { innerImageIds } from "../core/ops";
+import { connectorBox, sideImageRects, sideOutsets, type ResolveImage } from "../layout/sideImages";
+import { drawnOutsets, inkOrigin } from "../layout/inkOrigin";
 /**
  * SVG export — the whole map as one vector document.
  *
@@ -190,7 +192,7 @@ function nodeDepth(id: string, sheet: Sheet): number {
  * merely looks similar would show up as every line meeting its box at a
  * slightly wrong angle.
  */
-function connector(parent: Placed, child: Placed, sheet: Sheet, color: string, taper: boolean): { svg: string; sx: number; sy: number; vertical: boolean; childLeft: boolean } {
+function connector(parent: Placed, child: Placed, sheet: Sheet, color: string, taper: boolean, resolve: ResolveImage): { svg: string; sx: number; sy: number; vertical: boolean; childLeft: boolean } {
   const st = sheet.structure;
   const childLeft = child.x + child.w / 2 < parent.x + parent.w / 2;
   const vertical =
@@ -209,6 +211,10 @@ function connector(parent: Placed, child: Placed, sheet: Sheet, color: string, t
     ex = childLeft ? child.x + child.w : child.x;
     ey = child.y + child.h / 2;
   }
+  // A picture hung over the connector's end: the line meets its outer edge.
+  const pc = connectorBox(parent, resolve), kc = connectorBox(child, resolve);
+  if (vertical) { sy += pc.bottom; ey -= kc.top; }
+  else { sx += childLeft ? -pc.left : pc.right; ex += childLeft ? kc.right : -kc.left; }
   const dx = Math.abs(ex - sx);
   const cp1x = sx + (childLeft ? -dx * 0.45 : dx * 0.45);
   const cp2x = ex + (childLeft ? dx * 0.45 : -dx * 0.45);
@@ -468,19 +474,20 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
     return { svg: empty, nodes: 0, images: 0, imagesMissing: 0, width: 1, height: 1, bytes: empty.length, imageBytes: 0, report };
   }
 
+  const resolveImage = imageResolver(sheet);
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const p of placed) {
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x + p.w > maxX) maxX = p.x + p.w;
-    if (p.y + p.h > maxY) maxY = p.y + p.h;
+    const o = drawnOutsets(p, p.node, resolveImage, sideOutsets(p, p.node, resolveImage)) ?? { left: 0, right: 0, top: 0, bottom: 0 };
+    if (p.x - o.left < minX) minX = p.x - o.left;
+    if (p.y - o.top < minY) minY = p.y - o.top;
+    if (p.x + p.w + o.right > maxX) maxX = p.x + p.w + o.right;
+    if (p.y + p.h + o.bottom > maxY) maxY = p.y + p.h + o.bottom;
   }
   minX -= pad; minY -= pad; maxX += pad; maxY += pad;
   const width = maxX - minX;
   const height = maxY - minY;
 
   // Every distinct asset is fetched once, however many nodes point at it.
-  const resolveImage = imageResolver(sheet);
   const uris = new Map<string, string | null>();
   let imageBytes = 0;
   if (opts.imageDataUri) {
@@ -491,6 +498,7 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
       // Gallery and chart cells too — without them every cell exported as a
       // "missing" placeholder. An empty chart slot has no asset to fetch.
       for (const c of pos.cells) if (c.id) ids.add(c.id);
+      for (const r of sideImageRects(p, p.node, resolveImage)) ids.add(r.item.id);
     }
     for (const id of ids) {
       const uri = await opts.imageDataUri(id);
@@ -552,7 +560,7 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
     // A gravitating topic sits on its parent: no connector (core/orbit.ts).
     if (parent && !parent.node.style.freeform && !(p.node.style.orbit && isOrbit(sheet, p.node))) {
       const color = opts.linkColorOf(p.node.id);
-      const res = connector(parent, p, sheet, color, vflags.taper);
+      const res = connector(parent, p, sheet, color, vflags.taper, resolveImage);
       parts.push(res.svg);
       if (seenJunctions && nodeDepth(p.node.id, sheet) >= 2) {
         const side = res.vertical ? "v" : res.childLeft ? "l" : "r";
@@ -610,7 +618,7 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
     const boxShape = n.style.shape ?? "rounded";
     // The canvas's accent strip: an inset pill inside the padding, never on
     // pictures or galleries; the text keeps its original place.
-    if (vflags.accentStrip && !n.style.code && !isBarePicture(n) && !n.style.gallery && nodeImageIds(n).length === 0 && !n.style.fill && !freeformOwner(sheet, n.id) && (boxShape === "rounded" || boxShape === "rect") && nodeDepth(n.id, sheet) >= 2) {
+    if (vflags.accentStrip && !n.style.code && !isBarePicture(n) && !n.style.gallery && innerImageIds(n).length === 0 && !n.style.fill && !freeformOwner(sheet, n.id) && (boxShape === "rounded" || boxShape === "rect") && nodeDepth(n.id, sheet) >= 2) {
       const parent = n.parentId ? byId.get(n.parentId) : undefined;
       const onRight = parent ? p.x + p.w / 2 >= parent.x + parent.w / 2 : p.x + p.w / 2 >= 0;
       const inset = 2, barW = 3, vPad = Math.min(6, p.h * 0.25);
@@ -619,7 +627,8 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
     }
 
     const pos = positionedImageSlots(p, n, resolveImage);
-    for (const it of pos.items) {
+    const border = sideImageRects(p, n, resolveImage).map((r) => ({ id: r.item.id, x: r.x, y: r.y, size: { w: r.w, h: r.h } }));
+    for (const it of [...pos.items, ...border]) {
       const uri = uris.get(it.id) ?? null;
       if (uri) {
         parts.push(`<image x="${n3(it.x)}" y="${n3(it.y)}" width="${n3(it.size.w)}" height="${n3(it.size.h)}" href="${uri}" preserveAspectRatio="none"/>`);
@@ -694,12 +703,13 @@ export async function sheetToSvg(sheet: Sheet, opts: SvgExportOptions): Promise<
   if (overRels.length) parts.push("<g>", ...overRels, "</g>");
   // Handwriting last, over the items on its canvas, as on screen.
   for (const p of placed) {
-    if (!p.node.style.freeform) continue;
+    if (!p.node.style.ink) continue;
+    const at = inkOrigin(p, p.node, resolveImage);
     for (const stroke of inkStrokes(p.node.style)) {
       const line = inkPolyline(stroke);
       let d = "";
-      for (let i = 0; i < line.length; i += 2) d += `${i === 0 ? "M" : "L"}${n3(p.x + line[i])} ${n3(p.y + line[i + 1])}`;
-      parts.push(`<path d="${d}" fill="none" stroke="${esc(stroke.color ?? "#1a1a1a")}" stroke-width="${n3(stroke.width)}" stroke-linecap="round" stroke-linejoin="round"/>`);
+      for (let i = 0; i < line.length; i += 2) d += `${i === 0 ? "M" : "L"}${n3(at.x + line[i])} ${n3(at.y + line[i + 1])}`;
+      parts.push(`<path d="${d}" fill="none" stroke="${esc(stroke.color ?? "#1a1a1a")}" stroke-width="${n3(stroke.width)}" stroke-linecap="round" stroke-linejoin="round"${stroke.mark ? ` stroke-opacity="${INK_MARK_ALPHA}"` : ""}/>`);
     }
   }
   parts.push("</svg>");

@@ -175,7 +175,8 @@ export function NodeContextMenu({ menu, onClose }: Props): JSX.Element {
         New chart topic
       </button>
       {node.style.freeform && <button role="menuitem" onClick={act(() => store.createFreeformItem(node.id))}>Add text / node</button>}
-      {node.style.freeform && <button role="menuitem" onClick={act(() => store.toggleInkMode())}>Write with pen</button>}
+      {store.canInk(node.id) && <button role="menuitem" onClick={act(() => store.toggleInkMode())}>Write with pen</button>}
+      {!node.style.freeform && !!node.style.ink?.length && <button role="menuitem" onClick={act(() => store.clearInk(node.id))}>Clear pen marks</button>}
       {node.style.freeform && (freeformNote(store.sheet, node.id) ? <>
         <button role="menuitem" onClick={act(() => store.toggleCanvasNote(node.id))}>{state.shownCanvasNote === node.id ? "Hide notes" : "Show notes"}</button>
         <button role="menuitem" onClick={act(() => store.addCanvasNote(node.id))}>Edit note</button>

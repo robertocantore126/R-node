@@ -1533,6 +1533,10 @@ input[type="range"] {
   position: absolute;
   inset: 0;
   overflow: hidden;
+  /* Clip, not hidden: a hidden box can still be scrolled by the browser, which
+     it did to show the caret of a tall topic. The whole map slid away and left
+     a blank strip. RichEditor pans the camera instead (CaretInViewPlugin). */
+  overflow: clip;
 }
 
 .canvas {
@@ -1689,6 +1693,9 @@ input[type="range"] {
   content: "•";
   display: inline-block;
   width: var(--rnode-bullet-w, 1.2em);
+  /* Inherited from the item, it would pull the dot a whole column further
+     left, out of the topic. */
+  text-indent: 0;
 }
 
 .topic-rich-editable li li::before {
@@ -3240,4 +3247,151 @@ input[type="range"] {
   transform: translate(-50%, -50%) scale(2);
   color: var(--accent);
   opacity: 0.85;
+}
+
+/* Tools round selected text in the topic editor (src/ui/TextTools.tsx). */
+.text-tools {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.text-tools > * {
+  pointer-events: auto;
+  user-select: none;
+}
+
+/* Corner brackets, not a box: the text stays readable. */
+.text-tools-frame {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: none;
+  --b: linear-gradient(var(--accent), var(--accent));
+  background: var(--b) 0 0 / 7px 2px, var(--b) 0 0 / 2px 7px, var(--b) 0 100% / 7px 2px, var(--b) 0 100% / 2px 7px, var(--b) 100% 100% / 7px 2px, var(--b) 100% 100% / 2px 7px;
+  background-repeat: no-repeat;
+}
+
+.text-size-handle {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin: -14px 0 0 -8px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 0 0 2px var(--surface);
+  cursor: nesw-resize;
+  touch-action: none;
+}
+
+.text-size-value {
+  position: absolute;
+  bottom: calc(100% + 5px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.text-color-button {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle, #fff, transparent 60%), conic-gradient(from 90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  box-shadow: 0 0 0 2px var(--surface), 0 1px 4px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+
+.text-color-wheel {
+  position: absolute;
+  z-index: 3;
+  display: grid;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.wheel-disc {
+  position: relative;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, #fff, transparent), conic-gradient(from 90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.wheel-dark {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: #000;
+  pointer-events: none;
+}
+
+.wheel-dot {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-sizing: border-box;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+.wheel-light {
+  position: relative;
+  height: 12px;
+  border-radius: 6px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.wheel-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wheel-auto {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: none;
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.wheel-swatch {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.ink-width input.ink-color {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
 }

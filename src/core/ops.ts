@@ -12,6 +12,7 @@
  */
 import type { AttachmentInfo, Group, ImageSlot, MindNode, Position, Relationship, Sheet, StructureConfig, Style, Summary, TaskInfo, TextRun } from "./types";
 import { nowIso } from "./doc";
+import { sideImages } from "./sideImages";
 
 // ---------------------------------------------------------------------------
 // Op definitions
@@ -34,6 +35,13 @@ export function slotKey(slot: ImageSlot): "image" | "imageBottom" | "imageLeft" 
  * arrive long after the edit that caused them.
  */
 export function nodeImageIds(n: MindNode): string[] {
+  const out = innerImageIds(n);
+  for (const s of sideImages(n.style)) out.push(s.id);
+  return out;
+}
+
+/** Only the pictures INSIDE the box: what decides how the box itself is drawn. */
+export function innerImageIds(n: MindNode): string[] {
   const out: string[] = [];
   for (const slot of ["top", "bottom", "left", "right"] as const) {
     const id = n.style[slotKey(slot)];

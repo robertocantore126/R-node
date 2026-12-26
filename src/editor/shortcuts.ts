@@ -76,7 +76,7 @@ export function handleShortcut(store: EditorStore, e: KeyboardEvent, vw: number,
       // the topic, so one Escape should climb one level, and the Inspector
       // that edits the caption is only there while the topic is selected.
       store.clearGalleryCell();
-    } else if (s.selection.length > 0 || s.imageSel) {
+    } else if (s.selection.length > 0 || s.imageSel || s.sideSel) {
       store.clearSelection();
     }
     return true;
@@ -180,6 +180,7 @@ export function handleShortcut(store: EditorStore, e: KeyboardEvent, vw: number,
       // removes ONLY that picture's place in the node — never the node.
       if (s.gallerySel) store.deleteSelectedGalleryCell();
       else if (s.imageSel) store.deleteSelectedImage();
+      else if (s.sideSel) store.deleteSelectedSideImage();
       else if (s.relSel) store.deleteSelectedRelationship();
       else if (s.groupSel) store.deleteGroup(s.groupSel);
       else if (s.summarySel) store.deleteSummary(s.summarySel);

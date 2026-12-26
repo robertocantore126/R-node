@@ -1,6 +1,6 @@
 import { endpointFreeformOwner, freeformOwner, FREEFORM_HEADER, isBarePicture, isDiagramPage, isFreeTransform } from "../core/freeform";
 import { diagramShapePath, isDiagramShape, tracePath } from "../core/diagramShapes";
-import { inkPolyline, inkStrokes } from "../core/ink";
+import { INK_MARK_ALPHA, inkPolyline, inkStrokes } from "../core/ink";
 import { isOrbit } from "../core/orbit";
 import type { InkStroke } from "../core/types";
 import { quizMistakeNodeIds } from "../core/quiz";
@@ -18,7 +18,9 @@ import type { Group, ImageSlot, MindNode, RelAnchor, Relationship, ResolvedBorde
 import { buildObstacleIndex, connectHandles, headLen, headShape, queryObstacles, REL_END_R, relationshipRoute, relHeads, relLabelHeight, relLabelLines, REL_LABEL_LINE, relWidth, routeDistance, routeEnv, bendHandles, boxesMid, worldWaypoints, type ObstacleIndex, type RouteEnv, type HeadShape, type Rect, type RelRoute, type BendHandle } from "../layout/relationship";
 import { borderDash, BRANCH_STROKE, DEFAULT_GROUP_BORDER_WIDTH, DEFAULT_NODE_BORDER_WIDTH, GROUP_FILL_ALPHA, groupDash, groupLabel } from "../core/types";
 import { groupBoxes, groupRadius, groupShown, wavePoints, type Box, type GroupBox } from "../layout/groups";
-import { nodeImageIds } from "../core/ops";
+import { innerImageIds, nodeImageIds } from "../core/ops";
+import { canHaveSideImages, connectorBox, nearestBorderSpot, SIDE_IMAGE_SIZE, sideDropRect, sideImageRects, sideOutsets, type Outsets, type SideRect } from "../layout/sideImages";
+import { drawnOutsets, inkOrigin } from "../layout/inkOrigin";
 import { nodeRuns, OWN_LABEL_LINE, OWN_LABEL_PAD, wrapPlainLines } from "../core/text";
 import { resolvePaint } from "../core/shapeArt";
 import { asCodeLang, tokenize, type CodeLang } from "../core/codeHighlight";
@@ -121,13 +123,20 @@ export interface RenderState {
    * until the drop lands. x/y are world coords of the cursor; `side` snaps
    * the ghost onto that slot of the target node instead of the cursor.
    */
-  ghostImage?: { imageId: string; x: number; y: number; nodeId: string; side?: ImageSlot } | null;
+  ghostImage?: { imageId: string; x: number; y: number; nodeId: string; side?: ImageSlot; /** Display width, when it has one of its own. */ w?: number } | null;
   /**
    * Where a dragged gallery cell would land: a caret drawn in the gap it
    * would be inserted into (T25). `index` counts the gaps, so it runs from 0
    * to the cell count inclusive — `cells.length` is "after the last one".
    */
   galleryDrop?: { nodeId: string; index: number; line?: { x: number; y: number; w: number } } | null;
+  /** The selected picture on a topic's border (`sideImages` index). */
+  sideSel?: { nodeId: string; index: number } | null;
+  /**
+   * A dragged picture is close to this topic's border: the border handle, and
+   * (unless the picture already hangs there) an outline of where it would go.
+   */
+  sideDrop?: SideDrop | null;
   /**
    * Marquee drag preview: ids of the topics inside the drag box — they wear
    * the selection ring BEFORE the release commits them (the box itself is a
@@ -145,7 +154,7 @@ export interface RenderState {
   chartGrow?: { id: string; grow: "row" | "col"; offset: number; delta: number } | null;
   /** The freeform canvas whose note is on screen (Show notes), or null. */
   shownCanvasNote?: string | null;
-  /** The pen stroke being written (not in the document until released). */
+  /** The pen or highlighter stroke being written (not in the document until released). */
   inkDraft?: { canvasId: string; stroke: InkStroke } | null;
   /** Strokes the eraser has touched: hidden now, removed on release. */
   inkErased?: ReadonlySet<InkStroke> | null;
@@ -178,6 +187,15 @@ export interface RenderState {
   opaque?: boolean;
 }
 
+export interface SideDrop {
+  nodeId: string;
+  side: ImageSlot;
+  /** Centre of the picture along the side, 0..1. */
+  at: number;
+  /** Outline of the picture to come, map units. */
+  preview?: { w: number; h: number; imageId?: string };
+}
+
 interface Placed {
   node: MindNode;
   x: number; // top-left in world coords
@@ -185,6 +203,8 @@ interface Placed {
   w: number;
   h: number;
   visible: boolean;
+  /** What is drawn past the box: pictures on the border, pen strokes. */
+  pad?: Outsets;
   order?: number;
   visStamp?: number;
 }
@@ -303,8 +323,19 @@ export function toItemVector(deg: number | undefined, dx: number, dy: number): {
 }
 
 /** The area an item covers on the map, rotation included. */
-function coveredBox(p: { x: number; y: number; w: number; h: number; node: MindNode }): { x: number; y: number; w: number; h: number } {
-  return rotatedBox(p, p.node.style.rotation);
+function coveredBox(p: { x: number; y: number; w: number; h: number; node: MindNode; pad?: Outsets }): { x: number; y: number; w: number; h: number } {
+  return rotatedBox(paddedBox(p), p.node.style.rotation);
+}
+
+/** The box with the border pictures and strokes that reach past it. */
+function paddedBox(p: { x: number; y: number; w: number; h: number; pad?: Outsets }): { x: number; y: number; w: number; h: number } {
+  const o = p.pad;
+  return o ? { x: p.x - o.left, y: p.y - o.top, w: p.w + o.left + o.right, h: p.h + o.top + o.bottom } : p;
+}
+
+/** The outer corner of a border picture, where its size handle sits. */
+export function sideCorner(r: SideRect): { x: number; y: number } {
+  return { x: r.item.side === "left" ? r.x : r.x + r.w, y: r.item.side === "top" ? r.y : r.y + r.h };
 }
 
 /** On a frame's border or in its title strip, where a frame takes the pointer. */
@@ -784,11 +815,14 @@ export class Renderer {
       const m = measureNode(n, this.measurer, this.resolveImage ?? undefined);
       const x = n.position.x;
       const y = n.position.y;
-      const b = rotatedBox({ x, y, w: m.w, h: m.h }, n.style.rotation);
+      const pad = n.style.sideImages || n.style.ink
+        ? drawnOutsets(m, n, this.resolveImage, n.style.sideImages ? sideOutsets(m, n, this.resolveImage) : null)
+        : undefined;
+      const b = rotatedBox(paddedBox({ x, y, w: m.w, h: m.h, pad }), n.style.rotation);
       const visible =
         state.showHidden === true ||
         (b.x + b.w >= cx - vw / 2 - 40 && b.x <= cx + vw / 2 + 40 && b.y + b.h >= cy - vh / 2 - 40 && b.y <= cy + vh / 2 + 40);
-      out.push({ node: n, x, y, w: m.w, h: m.h, visible });
+      out.push(pad ? { node: n, x, y, w: m.w, h: m.h, visible, pad } : { node: n, x, y, w: m.w, h: m.h, visible });
     };
 
     // BFS from root, then floating nodes on top.
@@ -1610,7 +1644,7 @@ export class Renderer {
     }
     for (const [a, b, rel] of this.drawTreeArrowBatches(theme, overRels, state, shadowsOn)) this.drawRelationshipShadowed(theme, a, b, rel, state, shadowsOn);
     // Handwriting goes over the items on its canvas, to annotate them.
-    for (const p of visiblePlaced) if (p.node.style.freeform) this.drawInk(theme, p, state);
+    for (const p of visiblePlaced) this.drawInk(theme, p, state);
 
     // 4) groups & summaries (drawn over the nodes, geometry derived from members)
     this.drawGroupsAndSummaries(theme, state, byId);
@@ -1697,6 +1731,16 @@ export class Renderer {
     // Over the ghost, which would otherwise hide where the drop goes.
     if (state.galleryDrop) this.drawGalleryDrop(theme, state);
 
+    if (state.sideSel) {
+      const p = byId.get(state.sideSel.nodeId);
+      const r = p && this.sideRects(p).find((q) => q.index === state.sideSel!.index);
+      if (r) this.drawSideSelection(ctx, theme, r, s);
+    }
+    if (state.sideDrop) {
+      const p = byId.get(state.sideDrop.nodeId);
+      if (p) this.drawSideDrop(ctx, theme, p, state.sideDrop, s);
+    }
+
     // 7) relationship editing: connection arrows, endpoint handles, the line
     // being drawn, and the chart slider's preview.
     this.drawRelEditing(theme, state, byId);
@@ -1718,8 +1762,20 @@ export class Renderer {
     const oy = state.viewH / 2 - state.camera.y * s;
     octx.setTransform(this.dpr * s, 0, 0, this.dpr * s, this.dpr * ox, this.dpr * oy);
 
-    const visiblePlaced = this.visiblePlacedList(state);
-    const byId = this.placedById(state);
+    let visiblePlaced = this.visiblePlacedList(state);
+    let byId = this.placedById(state);
+    // The rings travel with the topics they are round.
+    if (state.tween && state.tween.size > 0) {
+      const moved = new Map(byId);
+      visiblePlaced = visiblePlaced.map((p) => {
+        const at = state.tween!.get(p.node.id);
+        if (!at) return p;
+        const q = { ...p, x: at.x, y: at.y };
+        moved.set(p.node.id, q);
+        return q;
+      });
+      byId = moved;
+    }
 
     const liveCtx = this.ctx;
     this.ctx = octx;
@@ -1952,6 +2008,17 @@ export class Renderer {
       ex = childLeft ? child.x + child.w : child.x;
       ey = child.y + child.h / 2;
     }
+    // A picture hung over the connector's end: the line meets its outer edge.
+    if (parent.node.style.sideImages) {
+      const c = connectorBox(parent, this.resolveImage);
+      if (vertical) sy += c.bottom;
+      else sx += childLeft ? -c.left : c.right;
+    }
+    if (child.node.style.sideImages) {
+      const c = connectorBox(child, this.resolveImage);
+      if (vertical) ey -= c.top;
+      else ex += childLeft ? c.right : -c.left;
+    }
     const dx = Math.abs(ex - sx);
     const cp1x = sx + (childLeft ? -dx * 0.45 : dx * 0.45);
     const cp2x = ex + (childLeft ? dx * 0.45 : -dx * 0.45);
@@ -2101,7 +2168,7 @@ export class Renderer {
       // Pictures and galleries are framed by their image: a bar down one
       // side of a photo reads as a misplaced drop shadow, not as a colour cue.
       !n.style.gallery &&
-      nodeImageIds(n).length === 0 &&
+      innerImageIds(n).length === 0 &&
       (boxShape === "rounded" || boxShape === "rect") &&
       !freeformOwner(state.sheet, n.id);
     const fill = accent ? theme.deepFill : this.resolveFill(theme, n, state.sheet);
@@ -2373,16 +2440,22 @@ export class Renderer {
     }
     ctx.strokeStyle = color;
     ctx.lineWidth = stroke.width;
+    const alpha = ctx.globalAlpha;
+    if (stroke.mark) ctx.globalAlpha = alpha * INK_MARK_ALPHA;
     ctx.stroke(path);
+    ctx.globalAlpha = alpha;
   }
 
   private drawInk(theme: RenderTheme, p: Placed, state: RenderState): void {
+    if (!p.node.style.ink && state.inkDraft?.canvasId !== p.node.id) return;
     const strokes = inkStrokes(p.node.style);
     const draft = state.inkDraft?.canvasId === p.node.id && state.inkDraft.stroke.path.length >= 2 ? state.inkDraft.stroke : null;
     if (strokes.length === 0 && !draft) return;
     const ctx = this.ctx;
     ctx.save();
-    ctx.translate(p.x, p.y);
+    const at = inkOrigin(p, p.node, this.resolveImage);
+    ctx.translate(at.x, at.y);
+    ctx.globalAlpha = state.tween?.get(p.node.id)?.alpha ?? 1;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     for (const stroke of strokes) {
@@ -2816,7 +2889,7 @@ export class Renderer {
       // Pictures and galleries are framed by their image: a bar down one
       // side of a photo reads as a misplaced drop shadow, not as a colour cue.
       !n.style.gallery &&
-      nodeImageIds(n).length === 0 &&
+      innerImageIds(n).length === 0 &&
       (boxShape === "rounded" || boxShape === "rect") &&
       !freeformOwner(state.sheet, n.id);
 
@@ -3224,11 +3297,16 @@ export class Renderer {
       }
     }
 
+    if (n.style.sideImages) for (const r of this.sideRects(p)) this.paintSlot(p, r.item.id, r.w, r.h, r.x, r.y);
+
     // collapsed badge (mirror to the left when the branch is left-side)
     if (!lodBare && n.collapsed && n.childrenIds.length > 0) {
       const count = this.hiddenCount(n, state.sheet);
       if (flags.junctions) {
-        const badge = this.collapsedBadgeRect(ctx, p, count);
+        // Past a picture hung where the badge goes.
+        const c = connectorBox(p, this.resolveImage);
+        const beside = p.x + p.w / 2 < 0 ? { ...p, x: p.x - c.left, w: p.w + c.left } : { ...p, w: p.w + c.right };
+        const badge = this.collapsedBadgeRect(ctx, beside, count);
         ctx.fillStyle = this.branchColor(theme, n, state.sheet);
         ctx.beginPath();
         ctx.roundRect(badge.x, badge.y, badge.w, badge.h, badge.r);
@@ -4343,12 +4421,12 @@ export class Renderer {
    * at the current zoom; if the bitmap isn't decoded yet, starts a decode
    * and draws nothing (a repaint brings it in when ready).
    */
-  private drawGhostImage(theme: RenderTheme, state: RenderState, ghost: { imageId: string; x: number; y: number; nodeId: string; side?: ImageSlot }): void {
+  private drawGhostImage(theme: RenderTheme, state: RenderState, ghost: NonNullable<RenderState["ghostImage"]>): void {
     const ctx = this.ctx;
     if (!this.resolveImage) return;
     const att = this.resolveImage(ghost.imageId);
     if (!att || att.w <= 0) return;
-    const imgW = Math.min(att.w, MAX_IMAGE_W);
+    const imgW = ghost.w ?? Math.min(att.w, MAX_IMAGE_W);
     const imgH = (imgW * att.h) / att.w;
     const neededPx = imgW * this.curScale * this.dpr;
     const { bucket, level } = this.imageDecodeSize(ghost.imageId, neededPx);
@@ -5403,8 +5481,9 @@ export class Renderer {
     await this.preloadNodeImages(placed, scale);
 
     const out = document.createElement("canvas");
-    out.width = Math.max(1, Math.round(placed.w * scale));
-    out.height = Math.max(1, Math.round(placed.h * scale));
+    const area = paddedBox(placed);
+    out.width = Math.max(1, Math.round(area.w * scale));
+    out.height = Math.max(1, Math.round(area.h * scale));
     const target = out.getContext("2d");
     if (!target) return null;
 
@@ -5432,7 +5511,7 @@ export class Renderer {
     try {
       target.save();
       target.scale(scale, scale);
-      target.translate(-placed.x, -placed.y);
+      target.translate(-area.x, -area.y);
       // A clean copy: no selection ring, no hover, no drop caret, no ghost —
       // the picture is of the topic, not of the editor looking at it.
       this.drawNode(THEMES[state.themeName], placed, {
@@ -5447,7 +5526,7 @@ export class Renderer {
         gallerySel: null,
         galleryDrop: null,
       });
-      if (placed.node.style.freeform) this.drawInk(THEMES[state.themeName], placed, state);
+      this.drawInk(THEMES[state.themeName], placed, state);
       target.restore();
     } finally {
       this.ctx = savedCtx;
@@ -5467,6 +5546,7 @@ export class Renderer {
     const pos = this.imageSlots(placed);
     for (const it of pos.items) wanted.push({ id: it.id, w: it.size.w });
     for (const c of pos.cells) wanted.push({ id: c.id, w: c.w, crop: c.crop });
+    for (const r of this.sideRects(placed)) wanted.push({ id: r.item.id, w: r.w });
     const results = await Promise.allSettled(
       wanted.map(async ({ id, w, crop }) => {
         // Same bucket arithmetic paintSlot uses, so the draw finds these
@@ -5816,6 +5896,140 @@ export class Renderer {
     return null;
   }
 
+  // -------------------------------------------------------------------------
+  // Pictures on a topic's border (Style.sideImages)
+  // -------------------------------------------------------------------------
+
+  private sideRects(p: Placed): SideRect[] {
+    return p.node.style.sideImages ? sideImageRects(p, p.node, this.resolveImage) : [];
+  }
+
+  /** The border picture under the point, or null. */
+  hitTestSideImage(state: RenderState, wx: number, wy: number): { nodeId: string; index: number; rect: SideRect } | null {
+    const placed = this.visiblePlacedList(state);
+    for (let i = placed.length - 1; i >= 0; i--) {
+      const p = placed[i];
+      if (!p.node.style.sideImages) continue;
+      for (const r of this.sideRects(p)) {
+        if (wx >= r.x && wx <= r.x + r.w && wy >= r.y && wy <= r.y + r.h) return { nodeId: p.node.id, index: r.index, rect: r };
+      }
+    }
+    return null;
+  }
+
+  /** World rect of one border picture, or null when it is gone. */
+  sideImageRect(state: RenderState, nodeId: string, index: number): SideRect | null {
+    const p = this.placedById(state).get(nodeId);
+    return (p && this.sideRects(p).find((r) => r.index === index)) ?? null;
+  }
+
+  /** The size handle of the selected border picture: its outer corner. */
+  hitTestSideResize(state: RenderState, wx: number, wy: number): boolean {
+    if (!state.sideSel) return false;
+    const r = this.sideImageRect(state, state.sideSel.nodeId, state.sideSel.index);
+    if (!r) return false;
+    const c = sideCorner(r);
+    const reach = Math.max(7, 9 / state.camera.scale);
+    return Math.abs(wx - c.x) <= reach && Math.abs(wy - c.y) <= reach;
+  }
+
+  /**
+   * The topic whose border a dragged picture is close to, and where along it.
+   * `keep` is the topic it already hangs on: it holds on for longer, or the
+   * topic stepping aside to make room would shake it off again.
+   */
+  sideTargetAt(state: RenderState, wx: number, wy: number, keep?: { nodeId: string; depth: number }): { nodeId: string; side: ImageSlot; at: number } | null {
+    const s = state.camera.scale;
+    const out = Math.min(60, Math.max(16, 30 / s));
+    let best: { nodeId: string; side: ImageSlot; at: number } | null = null;
+    let bestOff = Infinity;
+    for (const p of this.visiblePlacedList(state)) {
+      const mine = keep?.nodeId === p.node.id;
+      const reach = mine ? out + keep.depth + SIDE_IMAGE_SIZE / 2 : out;
+      if (wx < p.x - reach || wx > p.x + p.w + reach || wy < p.y - reach || wy > p.y + p.h + reach) continue;
+      const spot = nearestBorderSpot(p, wx, wy);
+      const inside = Math.min(12 / s, 0.25 * Math.min(p.w, p.h));
+      if (spot.distance > reach || spot.distance < -inside || !canHaveSideImages(state.sheet, p.node.id)) continue;
+      const off = Math.max(0, Math.abs(spot.distance) - (mine ? keep.depth : 0));
+      if (off < bestOff) { bestOff = off; best = { nodeId: p.node.id, side: spot.side, at: spot.at }; }
+    }
+    // Well inside another topic the pointer means that topic.
+    const over = best ? this.hitTest(state, wx, wy) : null;
+    if (over && over !== best?.nodeId && !state.sheet.nodes[over]?.style.freeform) return null;
+    return best;
+  }
+
+  private drawSideSelection(ctx: CanvasRenderingContext2D, theme: RenderTheme, r: SideRect, s: number): void {
+    ctx.strokeStyle = theme.selection;
+    this.strokeRing(ctx, r, RING_W_SELECTED);
+    const c = sideCorner(r), hs = 10 / s;
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, hs / 2, 0, Math.PI * 2);
+    ctx.fillStyle = theme.background;
+    ctx.fill();
+    ctx.lineWidth = 2 / s;
+    ctx.stroke();
+  }
+
+  /** The handle on the border a dragged picture is near, and where it lands. */
+  private drawSideDrop(ctx: CanvasRenderingContext2D, theme: RenderTheme, p: Placed, d: SideDrop, s: number): void {
+    const upright = d.side === "left" || d.side === "right";
+    const len = upright ? p.h : p.w;
+    const edge = d.side === "left" ? p.x : d.side === "right" ? p.x + p.w : d.side === "top" ? p.y : p.y + p.h;
+    const start = upright ? p.y : p.x;
+    let mid = start + d.at * len;
+    ctx.save();
+    if (d.preview) {
+      const { w, h, imageId } = d.preview;
+      const { x, y } = sideDropRect(p, d.side, d.at, w, h);
+      mid = upright ? y + h / 2 : x + w / 2;
+      ctx.globalAlpha = 0.6;
+      const bitmap = imageId ? this.findFallbackBitmap(imageId, this.IMAGE_BUCKET_MIN)?.entry.bitmap : null;
+      if (bitmap) ctx.drawImage(bitmap, x, y, w, h);
+      else {
+        ctx.globalAlpha = 0.18;
+        ctx.fillStyle = theme.selection;
+        ctx.fillRect(x, y, w, h);
+      }
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = theme.selection;
+      ctx.lineWidth = 1.5 / s;
+      ctx.setLineDash([5 / s, 4 / s]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.setLineDash([]);
+    }
+    // The side it slides along, lit up.
+    ctx.strokeStyle = theme.selection;
+    ctx.lineCap = "round";
+    ctx.lineWidth = 3 / s;
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    if (upright) { ctx.moveTo(edge, start); ctx.lineTo(edge, start + len); }
+    else { ctx.moveTo(start, edge); ctx.lineTo(start + len, edge); }
+    ctx.stroke();
+    // The handle: a pill on the border with a chevron at each end.
+    ctx.globalAlpha = 1;
+    const long = 34 / s, thick = 12 / s;
+    const hx = upright ? edge - thick / 2 : mid - long / 2, hy = upright ? mid - long / 2 : edge - thick / 2;
+    ctx.beginPath();
+    ctx.roundRect(hx, hy, upright ? thick : long, upright ? long : thick, thick / 2);
+    ctx.fillStyle = theme.selection;
+    ctx.fill();
+    ctx.strokeStyle = theme.background;
+    ctx.lineWidth = 1.5 / s;
+    ctx.stroke();
+    ctx.beginPath();
+    const cx = hx + (upright ? thick : long) / 2, cy = hy + (upright ? long : thick) / 2;
+    for (const sign of [-1, 1]) {
+      const tip = sign * 11 / s, back = sign * 7.5 / s, wide = 3 / s;
+      if (upright) { ctx.moveTo(cx - wide, cy + back); ctx.lineTo(cx, cy + tip); ctx.lineTo(cx + wide, cy + back); }
+      else { ctx.moveTo(cx + back, cy - wide); ctx.lineTo(cx + tip, cy); ctx.lineTo(cx + back, cy + wide); }
+    }
+    ctx.stroke();
+    ctx.restore();
+    this.resetCanvasState();
+  }
+
   /**
    * World-space rects of a node's gallery cells — what `galleryInsertIndex`
    * needs to turn a cursor position into a drop position. Empty for a topic
@@ -5931,7 +6145,7 @@ export class Renderer {
     const all = this.placedNodes(state);
     if (!all.length) return { minX:0,minY:0,maxX:100,maxY:100 };
     let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-    for (const p of all) { minX=Math.min(minX,p.x);minY=Math.min(minY,p.y);maxX=Math.max(maxX,p.x+p.w);maxY=Math.max(maxY,p.y+p.h); }
+    for (const q of all) { const p=paddedBox(q); minX=Math.min(minX,p.x);minY=Math.min(minY,p.y);maxX=Math.max(maxX,p.x+p.w);maxY=Math.max(maxY,p.y+p.h); }
     return {minX:minX-20,minY:minY-20,maxX:maxX+20,maxY:maxY+20};
   }
 
@@ -6026,7 +6240,8 @@ export class Renderer {
 
   private exportBounds(state: RenderState): { minX: number; minY: number; maxX: number; maxY: number } {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const p of this.placedNodes({ ...state, showHidden: true })) {
+    for (const q of this.placedNodes({ ...state, showHidden: true })) {
+      const p = paddedBox(q);
       if (p.x < minX) minX = p.x;
       if (p.y < minY) minY = p.y;
       if (p.x + p.w > maxX) maxX = p.x + p.w;
@@ -6073,7 +6288,7 @@ export class Renderer {
     }
     for (const p of all) this.drawNode(theme, p, { ...state, showHidden: true }, false);
     paintRels(true);
-    for (const p of all) if (p.node.style.freeform) this.drawInk(theme, p, state);
+    for (const p of all) this.drawInk(theme, p, state);
     // export with a fixed 1px-ish stroke scale
     this.drawGroupsAndSummaries(theme, { ...state, showHidden: true, camera: { ...state.camera, scale: 1 } }, byId);
   }

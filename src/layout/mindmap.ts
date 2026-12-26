@@ -28,6 +28,7 @@ import { clampOrbit, isOrbit } from "../core/orbit";
 import { groupLabel, groupRuns, type MindNode, type Sheet } from "../core/types";
 import { CHART_NOTE_GAP, GROUP_LABEL_H, GROUP_PAD, imageResolver, measureNode, positionedImageSlots, type TextMeasurer } from "./measure";
 import { chartSlotNote, freeformNote } from "../core/chartNotes";
+import { connectorCovers, SIDE_IMAGE_CLEAR, sideOutsets, type Outsets } from "./sideImages";
 
 export { imageResolver, measureNode } from "./measure";
 export type { Extent, TextMeasurer } from "./measure";
@@ -80,6 +81,28 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     }
     return e;
   };
+  /** Room taken by pictures on a topic's border, and the part on its connectors. */
+  const NO_SIDES = { out: { left: 0, right: 0, top: 0, bottom: 0 }, cover: { left: 0, right: 0, top: 0, bottom: 0 } };
+  const sideRoom = new Map<string, { out: Outsets; cover: Outsets }>();
+  const sides = (n: MindNode): { out: Outsets; cover: Outsets } => {
+    if (!n.style.sideImages) return NO_SIDES;
+    let s = sideRoom.get(n.id);
+    if (!s) sideRoom.set(n.id, (s = { out: sideOutsets(size(n), n, resolveImage), cover: connectorCovers(size(n), n, resolveImage) }));
+    return s;
+  };
+  /**
+   * The gap between a parent and a child, going from the parent's side `from`
+   * to the child's side `to`. A picture on the connector's end pushes the
+   * child away by its whole depth, so the line keeps its length; one beside
+   * it only has to clear the other column.
+   */
+  const gapTo = (parent: MindNode, kid: MindNode, from: keyof Outsets, to: keyof Outsets): number => {
+    const base = levelGap(parent.id);
+    if (!parent.style.sideImages && !kid.style.sideImages) return base;
+    const p = sides(parent), k = sides(kid);
+    const deep = p.out[from] + k.out[to];
+    return Math.max(base + p.cover[from] + k.cover[to], deep > 0 ? deep + SIDE_IMAGE_CLEAR : 0);
+  };
   /** Distance from a topic to its children's column (or row). */
   const diagram = st.structureType === "diagram";
   const levelGap = (parentId: string): number => (diagram ? DIAGRAM_LEVEL_GAP : parentId === sheet.rootNodeId ? LEVEL_GAP_ROOT : LEVEL_GAP);
@@ -123,11 +146,47 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
       marginAfter.set(last, (marginAfter.get(last) ?? 0) + GROUP_PAD);
     }
   }
-  const before = (id: string): number => marginBefore.get(id) ?? 0;
-  const after = (id: string): number => marginAfter.get(id) ?? 0;
+  const groupBefore = (id: string): number => marginBefore.get(id) ?? 0;
+  const groupAfter = (id: string): number => marginAfter.get(id) ?? 0;
+  // Pictures on the border that stick out of the topic's own branch.
+  const inRows = st.structureType !== "mindmap" && st.orientation !== "horizontal";
+  const spill = (id: string, end: "start" | "end"): number => {
+    const n = sheet.nodes[id];
+    if (!n?.style.sideImages) return 0;
+    const o = sides(n).out;
+    return inRows
+      ? Math.max(0, size(n).w / 2 + (end === "start" ? o.left : o.right) - subtreeWidth(id) / 2)
+      : Math.max(0, size(n).h / 2 + (end === "start" ? o.top : o.bottom) - subtreeHeight(id) / 2);
+  };
+  const before = (id: string): number => groupBefore(id) + spill(id, "start");
+  const after = (id: string): number => groupAfter(id) + spill(id, "end");
   /** A child's share of its parent's column: its branch plus group room. */
   const slotH = (id: string): number => before(id) + subtreeHeight(id) + after(id);
   const slotW = (id: string): number => before(id) + subtreeWidth(id) + after(id);
+
+  /**
+   * A branch's height with no border pictures in it. Which side a branch goes
+   * to is decided with this: sliding or resizing a picture must nudge topics,
+   * never send a branch across the map.
+   */
+  const anySides = Object.values(sheet.nodes).some((n) => n.style.sideImages);
+  const bareCache = new Map<string, number>();
+  const bareSlotH = (id: string): number => {
+    if (!anySides) return slotH(id);
+    let v = bareCache.get(id);
+    if (v === undefined) {
+      const n = sheet.nodes[id];
+      if (!n) return 0;
+      const h = size(n).h, kids = leaf(n) ? [] : kidsOf(n), k = kids.length, gap = siblingGap(id);
+      const sum = kids.reduce((t, kid) => t + bareSlotH(kid.id), 0);
+      // As in subtreeHeight: a column beside the topic, or a stack round it.
+      const block = k === 0 ? h
+        : st.structureType === "mindmap" || diagram ? Math.max(h, sum + gap * (k - 1))
+        : sum + h + gap * (k === 1 ? 2 : k);
+      bareCache.set(id, (v = groupBefore(id) + block + groupAfter(id)));
+    }
+    return v;
+  };
 
   /**
    * Vertical placement of `kids` around a parent box of height `parentH`.
@@ -139,10 +198,11 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     const gap = siblingGap(parentId);
     const k = kids.length;
     const blocks = kids.map((kid) => slotH(kid.id));
-    const groupTotal = (from: number, to: number): number => {
+    const bare = kids.map((kid) => bareSlotH(kid.id));
+    const groupTotal = (from: number, to: number, of = blocks): number => {
       if (from >= to) return 0;
       let t = 0;
-      for (let i = from; i < to; i++) t += blocks[i];
+      for (let i = from; i < to; i++) t += of[i];
       return t + gap * (to - from - 1);
     };
     // choose the above-count that balances the two groups (first minimal diff
@@ -150,7 +210,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     let best = 0;
     let bestDiff = Infinity;
     for (let ac = 0; ac <= k; ac++) {
-      const diff = Math.abs(groupTotal(0, ac) - groupTotal(ac, k));
+      const diff = Math.abs(groupTotal(0, ac, bare) - groupTotal(ac, k, bare));
       if (diff < bestDiff) {
         bestDiff = diff;
         best = ac;
@@ -158,15 +218,16 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     }
     const aboveTotal = groupTotal(0, best);
     const belowTotal = groupTotal(best, k);
-    const blockH = aboveTotal + gap + parentH + gap + belowTotal;
+    const out = sides(sheet.nodes[parentId]).out;
+    const blockH = aboveTotal + gap + out.top + parentH + out.bottom + gap + belowTotal;
 
     const centers = new Map<string, number>();
-    let y = -parentH / 2 - gap - aboveTotal; // top of the above group
+    let y = -parentH / 2 - out.top - gap - aboveTotal; // top of the above group
     for (let i = 0; i < best; i++) {
       centers.set(kids[i].id, y + before(kids[i].id) + subtreeHeight(kids[i].id) / 2);
       y += blocks[i] + gap;
     }
-    y = parentH / 2 + gap; // top of the below group
+    y = parentH / 2 + out.bottom + gap; // top of the below group
     for (let i = best; i < k; i++) {
       centers.set(kids[i].id, y + before(kids[i].id) + subtreeHeight(kids[i].id) / 2);
       y += blocks[i] + gap;
@@ -219,7 +280,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
       if (force || n.position.manual) positions.set(n.id, { x: n.position.x, y: n.position.y });
     }
     placeFreeformContents();
-    const bounds = boundsOf(positions, sheet, size);
+    const bounds = boundsOf(positions, sheet, size, sides);
     placeChartNotes();
     return { positions, bounds };
   }
@@ -252,7 +313,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
 
   // Bounds first: a note is drawn only while it is open, so it must not
   // widen what "fit to screen" frames.
-  const bounds = boundsOf(positions, sheet, size);
+  const bounds = boundsOf(positions, sheet, size, sides);
   placeChartNotes();
   return { positions, bounds };
 
@@ -400,7 +461,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
       } else {
         let rightCount = autoKids.length;
         if (st.autoBalance && autoKids.length > 1) {
-          const heights = autoKids.map((k) => slotH(k.id));
+          const heights = autoKids.map((k) => bareSlotH(k.id));
           const total = heights.reduce((a, b) => a + b, 0);
           // A group must land on ONE side of the root: split across it, its
           // box would span the whole map. Members count by the main branch
@@ -444,7 +505,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
         const sideSign: -1 | 1 = group === rightGroup ? 1 : -1;
         const { centers } = stacked(id, group, h);
         for (const kid of group) {
-          placeMindmap(kid.id, cx + sideSign * (w / 2 + levelGap(id) + size(kid).w / 2), cy + centers.get(kid.id)!, sideSign);
+          placeMindmap(kid.id, cx + sideSign * (w / 2 + gapTo(n, kid, sideSign > 0 ? "right" : "left", sideSign > 0 ? "left" : "right") + size(kid).w / 2), cy + centers.get(kid.id)!, sideSign);
         }
       }
     } else {
@@ -462,7 +523,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
       for (const kid of kids) {
         const ke = size(kid);
         const kidCy = yCursor + before(kid.id) + subtreeHeight(kid.id) / 2;
-        placeMindmap(kid.id, currentCx + side * (w / 2 + levelGap(id) + ke.w / 2), kidCy, side);
+        placeMindmap(kid.id, currentCx + side * (w / 2 + gapTo(n, kid, side > 0 ? "right" : "left", side > 0 ? "left" : "right") + ke.w / 2), kidCy, side);
         yCursor += slotH(kid.id) + siblingGap(id);
       }
     }
@@ -496,7 +557,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
     } else if (dir === "right") {
       const { centers } = stacked(id, kids, h);
       for (const kid of kids) {
-        placeHierarchical(kid.id, cx + w / 2 + levelGap(id) + size(kid).w / 2, cy + centers.get(kid.id)!, dir);
+        placeHierarchical(kid.id, cx + w / 2 + gapTo(n, kid, "right", "left") + size(kid).w / 2, cy + centers.get(kid.id)!, dir);
       }
     } else {
       const widths = kids.map((kid) => slotW(kid.id));
@@ -505,7 +566,7 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
       for (let i = 0; i < kids.length; i++) {
         const kid = kids[i];
         const sw = widths[i];
-        placeHierarchical(kid.id, cursor + before(kid.id) + subtreeWidth(kid.id) / 2, cy + h / 2 + levelGap(id) + size(kid).h / 2, dir);
+        placeHierarchical(kid.id, cursor + before(kid.id) + subtreeWidth(kid.id) / 2, cy + h / 2 + gapTo(n, kid, "bottom", "top") + size(kid).h / 2, dir);
         cursor += sw + siblingGap(id);
       }
     }
@@ -521,14 +582,15 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
         if (!node) return;
         const p = positions.get(nodeId) ?? { x: node.position.x, y: node.position.y };
         const h = size(node).h;
-        minY = Math.min(minY, p.y);
-        maxY = Math.max(maxY, p.y + h);
+        const out = sides(node).out;
+        minY = Math.min(minY, p.y - out.top);
+        maxY = Math.max(maxY, p.y + h + out.bottom);
         if (!node.collapsed && !node.style.freeform) for (const kid of kidsOf(node)) visit(kid.id);
       };
       visit(id);
       // The group room counts as part of the branch, or the collision pass
       // would slide a neighbour back into the space the stacking reserved.
-      return { minY: minY - before(id), maxY: maxY + after(id) };
+      return { minY: minY - groupBefore(id), maxY: maxY + groupAfter(id) };
     };
 
     const shiftAutoSubtree = (id: string, dy: number): void => {
@@ -608,17 +670,19 @@ export function layoutSheet(sheet: Sheet, force = false, measurer?: TextMeasurer
 function boundsOf(
   positions: Map<string, { x: number; y: number }>,
   sheet: Sheet,
-  size: (n: MindNode) => { w: number; h: number }
+  size: (n: MindNode) => { w: number; h: number },
+  sides: (n: MindNode) => { out: Outsets },
 ): { minX: number; minY: number; maxX: number; maxY: number } {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const [id, p] of positions.entries()) {
     const n = sheet.nodes[id];
     if (!n) continue;
     const { w, h } = size(n);
-    minX = Math.min(minX, p.x);
-    minY = Math.min(minY, p.y);
-    maxX = Math.max(maxX, p.x + w);
-    maxY = Math.max(maxY, p.y + h);
+    const { out } = sides(n);
+    minX = Math.min(minX, p.x - out.left);
+    minY = Math.min(minY, p.y - out.top);
+    maxX = Math.max(maxX, p.x + w + out.right);
+    maxY = Math.max(maxY, p.y + h + out.bottom);
   }
   if (!isFinite(minX)) return { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   return { minX, minY, maxX, maxY };

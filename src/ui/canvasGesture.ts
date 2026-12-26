@@ -38,6 +38,9 @@ export type CanvasGesture =
   | { kind: "resize-image"; nodeId: string; startWorldX: number; startWorldY: number; edgeX: -1 | 0 | 1; edgeY: -1 | 0 | 1; aspect: number; startWidth: number }
   /** A picture carried to another topic; `dropSlot` is the side it would take. */
   | { kind: "move-image"; nodeId: string; slot: ImageSlot; dropSlot: ImageSlot }
+  /** A picture on a topic's border slid along it, or carried to another border. */
+  | { kind: "slide-side-image"; nodeId: string; index: number; imageId: string; grabX: number; grabY: number; w: number; h: number; on: { nodeId: string; side: ImageSlot } | null }
+  | { kind: "resize-side-image"; nodeId: string; index: number; startWorldX: number; startWorldY: number; startWidth: number; aspect: number; signX: 1 | -1; signY: 1 | -1 }
   /** A gallery cell in hand; `to` is the gap it would drop into. */
   | { kind: "move-cell"; from: { nodeId: string; index: number }; to: { nodeId: string; index: number; col?: number } | null }
   /** A picture of a seamless gallery resized by its edges; `items` is the list as the press found it. */
@@ -49,7 +52,7 @@ export type CanvasGesture =
    * the bends (world) - or, for the label, its offset - when the press began.
    */
   | { kind: "rel-bend"; relId: string; mode: "point" | "insert" | "segment" | "label"; index: number; base: { x: number; y: number }[]; startWorldX: number; startWorldY: number }
-  /** A pen stroke being written; the origin converts world points to canvas-local. */
+  /** A pen stroke being written; the origin (layout/inkOrigin.ts) converts world points to stroke ones. */
   | { kind: "ink-stroke"; canvasId: string; originX: number; originY: number; stroke: InkStroke }
   /** The eraser passing over a canvas; `erased` is removed on release. */
   | { kind: "ink-erase"; canvasId: string; originX: number; originY: number; erased: Set<InkStroke> }
@@ -61,7 +64,7 @@ const BACK_TO_IDLE = ["idle"] as const;
 
 /** A gesture only ever starts from idle and only ever ends there. */
 export const CANVAS_GESTURE_TABLE: TransitionTable<CanvasGesture> = {
-  idle: ["pan", "marquee", "node-drag", "group-drag", "boundary-drag", "resize-topic", "resize-freeform", "resize-item", "transform-topic", "rotate-item", "resize-image", "move-image", "move-cell", "resize-tile", "connect", "rel-bend", "chart-grow", "ink-stroke", "ink-erase"],
+  idle: ["pan", "marquee", "node-drag", "group-drag", "boundary-drag", "resize-topic", "resize-freeform", "resize-item", "transform-topic", "rotate-item", "resize-image", "move-image", "slide-side-image", "resize-side-image", "move-cell", "resize-tile", "connect", "rel-bend", "chart-grow", "ink-stroke", "ink-erase"],
   pan: BACK_TO_IDLE,
   marquee: BACK_TO_IDLE,
   "node-drag": BACK_TO_IDLE,
@@ -74,6 +77,8 @@ export const CANVAS_GESTURE_TABLE: TransitionTable<CanvasGesture> = {
   "rotate-item": BACK_TO_IDLE,
   "resize-image": BACK_TO_IDLE,
   "move-image": BACK_TO_IDLE,
+  "slide-side-image": BACK_TO_IDLE,
+  "resize-side-image": BACK_TO_IDLE,
   "move-cell": BACK_TO_IDLE,
   "resize-tile": BACK_TO_IDLE,
   connect: BACK_TO_IDLE,
@@ -98,5 +103,5 @@ export function gestureHoldsKeyboard(gesture: CanvasGesture): boolean {
 }
 
 export function isResizeGesture(kind: CanvasGesture["kind"]): boolean {
-  return kind === "resize-topic" || kind === "resize-freeform" || kind === "resize-item" || kind === "transform-topic" || kind === "rotate-item" || kind === "resize-image" || kind === "resize-tile";
+  return kind === "resize-topic" || kind === "resize-freeform" || kind === "resize-item" || kind === "transform-topic" || kind === "rotate-item" || kind === "resize-image" || kind === "resize-side-image" || kind === "resize-tile";
 }

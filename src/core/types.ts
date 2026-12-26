@@ -109,6 +109,16 @@ export interface ShapePart {
 /** Which of the four edges of a topic box an image is attached to. */
 export type ImageSlot = "top" | "bottom" | "left" | "right";
 
+/** A picture hung on the outside of a topic's border (layout/sideImages.ts). */
+export interface SideImage {
+  id: string;
+  side: ImageSlot;
+  /** Its centre along that side, 0 (left or top end) to 1. */
+  at: number;
+  /** Display width, map units; the height follows the picture. */
+  w: number;
+}
+
 /**
  * One cell of a gallery topic (T25): an attachment id plus the caption drawn
  * under it.
@@ -258,14 +268,17 @@ export function borderDash(style: BorderStyle | undefined, width: number): { das
 }
 
 /**
- * One pen stroke on a freeform canvas. `path` is flat `[x, y, ...]` in
- * canvas-local units; no `color` means the theme's text colour.
+ * One pen stroke on a freeform canvas or a map topic. `path` is flat
+ * `[x, y, ...]`, measured from `inkOrigin` (layout/inkOrigin.ts); no `color`
+ * means the theme's text colour.
  */
 export interface InkStroke {
   path: number[];
   /** Constant thickness, in map units (pixels at 100% zoom). */
   width: number;
   color?: string;
+  /** A highlighter stroke: see-through, so the text under it stays readable. */
+  mark?: boolean;
 }
 
 export interface Style {
@@ -292,8 +305,10 @@ export interface Style {
    * in every other way: items live inside it, move with it, grow it.
    */
   container?: { headerFill?: string };
-  /** Handwriting on a freeform canvas, oldest first (see core/ink.ts). */
+  /** Handwriting on a freeform canvas or a map topic, oldest first (see core/ink.ts). */
   ink?: InkStroke[];
+  /** Pictures hung on the outside of the border; they do not change the box. */
+  sideImages?: SideImage[];
   /**
    * The id of a freeform canvas's note: a floating topic whose `chartNote`
    * points back here. Valid only when both sides agree (`freeformNote`).

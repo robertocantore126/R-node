@@ -177,6 +177,13 @@ export function freeformOwner(sheet: Sheet, id: string): string | null {
   return null;
 }
 
+/** Whether the pen writes on this map topic itself. Items of a canvas do not:
+ *  there the pen writes on the canvas. */
+export function canInkTopic(sheet: Sheet, id: string): boolean {
+  const n = sheet.nodes[id];
+  return !!n && !n.style.freeform && sheet.structure.structureType !== "diagram" && !freeformOwner(sheet, id);
+}
+
 /**
  * Nearest enclosing canvas for a relationship endpoint (either a topic id or
  * a group id). A group belongs to the canvas holding its members.

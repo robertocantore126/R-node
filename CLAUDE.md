@@ -65,6 +65,11 @@ Everything else — `theme.ts`, `shortcuts.ts`, `pasteSanitizer.ts`, `Outliner`,
 - Autosave -> no timer exists. Persistence goes through a `StorageAdapter`
   (`LocalStorageAdapter` on web, `TauriStorageAdapter` on desktop) in
   `src/persist/storage.ts`.
+- Pictures hung on a topic's border -> geometry in `src/layout/sideImages.ts`
+  (layout, renderer and exports all read it), stored data in
+  `src/core/sideImages.ts`. Pen marks: `src/core/ink.ts`, measured from
+  `src/layout/inkOrigin.ts`.
+- Size handle and colour wheel round selected text -> `src/ui/TextTools.tsx`.
 - Where a topic ends up on screen -> `src/layout/mindmap.ts` (`layoutSheet`,
   `applyLayout`); `position.manual === true` means user-placed, and layout must
   preserve it.

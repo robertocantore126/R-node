@@ -75,10 +75,11 @@ describe("store", () => {
     expect(inkOf(store, canvas)).toHaveLength(1);
   });
 
-  it("refuses a topic that is not a canvas", () => {
-    const { store } = storeWithCanvas();
-    store.addInkStroke(store.sheet.rootNodeId, line());
-    expect(store.doc.node(store.sheet.rootNodeId)!.style.ink).toBeUndefined();
+  it("refuses an item on a canvas: the canvas itself takes the stroke", () => {
+    const { store, canvas } = storeWithCanvas();
+    const item = store.createFreeformItem(canvas)!;
+    store.addInkStroke(item, line());
+    expect(store.doc.node(item)!.style.ink).toBeUndefined();
   });
 
   it("grows the canvas for writing past its edge, in the same undo step", () => {

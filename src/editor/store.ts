@@ -28,7 +28,11 @@ import { History } from "../core/history";
 import { applyOp, applyWithInverse, makeOp, nodeImageIds, slotKey, type Op } from "../core/ops";
 import { validateSheet } from "../core/validate";
 import { trace } from "../dev/trace";
-import { INK_DEFAULT_WIDTH, inkBounds, inkStrokes } from "../core/ink";
+import { INK_DEFAULT_WIDTH, INK_MARK_COLOR, INK_MARK_WIDTH, inkBounds, inkStrokes } from "../core/ink";
+import { sideImages, withSides } from "../core/sideImages";
+import { canInkTopic } from "../core/freeform";
+import type { SideImage } from "../core/types";
+import { canHaveSideImages, connectorCovers, defaultSideWidth, SIDE_IMAGE_MAX, SIDE_IMAGE_MIN, sideOutsets } from "../layout/sideImages";
 import type { InkStroke } from "../core/types";
 import { Machine, registerInspectable } from "./machine";
 import { LongOps, SAVE_FLOW_TABLE, saveRerunAllowed, selectionFields, selectionTargetOf, type LongOpKind, type LongOpView, type SaveFlow, type SaveOutcome, type SelectionTarget } from "./editorMachines";
@@ -255,14 +259,17 @@ function ratedDecks(decks: FlashcardDeck[] | undefined, deckId: string, cardInde
 
 export type NavDir = "up" | "down" | "left" | "right";
 
-/** What a left press does on the map. "ink" writes on freeform canvases. */
+/** What a left press does on the map. "ink" writes on topics and freeform canvases. */
 export type EditorMode = "select" | "pan" | "ink";
 
 export interface InkSettings {
-  tool: "pen" | "eraser";
+  tool: "pen" | "marker" | "eraser";
   /** Null follows the theme's text colour. */
   color: string | null;
   width: number;
+  /** The highlighter keeps a colour and width of its own. */
+  markColor: string;
+  markWidth: number;
 }
 
 export interface EditorState {
@@ -337,6 +344,8 @@ export interface EditorState {
    * nobody is looking at.
    */
   gallerySel: { nodeId: string; index: number } | null;
+  /** The selected picture on a topic's border. Exclusive, like `imageSel`. */
+  sideSel: { nodeId: string; index: number } | null;
   /** Heavy operation in flight (a save with images, which builds the
    *  .rnode.zip). The status bar shows a progress bar with a cancel button;
    *  null = nothing heavy running. progress is 0..1, null = indeterminate. */
@@ -592,7 +601,7 @@ export class EditorStore {
       grid: d.settings?.grid,
       structureType: d.sheets[0].structure.structureType,
       mode: "select",
-      ink: { tool: "pen", color: null, width: INK_DEFAULT_WIDTH },
+      ink: { tool: "pen", color: null, width: INK_DEFAULT_WIDTH, markColor: INK_MARK_COLOR, markWidth: INK_MARK_WIDTH },
       shownCanvasNote: null,
       relFrom: null,
       relSel: null,
@@ -602,6 +611,7 @@ export class EditorStore {
       imageSel: null,
       imageSlot: null,
       gallerySel: null,
+      sideSel: null,
       op: null,
     };
   }
@@ -2422,7 +2432,8 @@ export class EditorStore {
       !this.state.relSel &&
       !this.state.groupSel &&
       !this.state.summarySel &&
-      !this.state.imageSel
+      !this.state.imageSel &&
+      !this.state.sideSel
     )
       return;
     trace.mark("ui", "ui:selection", { count: 0 });
@@ -5990,6 +6001,208 @@ export class EditorStore {
     this.notify();
   }
 
+  // -------------------------------------------------------------------------
+  // Pictures on a topic's border (Style.sideImages, layout/sideImages.ts)
+  // -------------------------------------------------------------------------
+
+  /** Told just before topics step aside for a border picture, so the map can
+   *  glide to the new layout instead of jumping. */
+  onSoftMove: (() => void) | null = null;
+
+  canHaveSideImages(nodeId: string): boolean {
+    return canHaveSideImages(this.sheet, nodeId);
+  }
+
+  selectSideImage(nodeId: string, index: number): void {
+    const list = sideImages(this.model.node(nodeId)?.style ?? {});
+    if (index < 0 || index >= list.length) return trace.ignored("select:side-image", "no such picture", { nodeId, index });
+    this.commitDraftOnLeave();
+    trace.mark("ui", "ui:selection", { sideImage: true, index });
+    this.setSelectionTarget({ kind: "sideImage", nodeId, index });
+    this.state.editingId = null;
+    this.state.pendingInsert = null;
+    this.notify();
+  }
+
+  /** Delete/Backspace on a border picture: only its place on the topic goes. */
+  deleteSelectedSideImage(): void {
+    const sel = this.state.sideSel;
+    if (!sel) return;
+    this.setSelectionTarget({ kind: "none" });
+    const node = this.model.node(sel.nodeId);
+    const list = node ? sideImages(node.style) : [];
+    if (!node || !list[sel.index]) return this.notify();
+    this.applySideStyles([[node, withSides(node.style, list.filter((_, i) => i !== sel.index))]]);
+    trace.applied("side-image:delete", { nodeId: node.id });
+  }
+
+  /** One undo step, then the layout at once, gliding. */
+  private applySideStyles(changes: [MindNode, Style][]): void {
+    this.onSoftMove?.();
+    this.execOps(changes.map(([n, style]) => makeOp<Op & { type: "setStyle" }>("setStyle", { id: n.id, style, prev: n.style })));
+    this.settleLayoutNow();
+  }
+
+  private newSideImage(id: string, side: ImageSlot, at: number, width?: number): SideImage {
+    const card = this.sheet.attachments.find((a) => a.id === id);
+    return { id, side, at: Math.max(0, Math.min(1, at)), w: width ?? defaultSideWidth(card?.w ?? 0, card?.h ?? 0) };
+  }
+
+  /** Import picture files and hang them on a topic's border, as one undo step. */
+  async attachSideImageFiles(nodeId: string, files: (Blob & { name?: string })[], side: ImageSlot, at: number): Promise<{ ok: boolean; reason?: string }> {
+    const sheet = this.sheet;
+    const cards: AttachmentInfo[] = [];
+    let reason: string | undefined;
+    for (const file of files) {
+      const res = await this.importToCard(file);
+      if (res.ok) cards.push(res.card);
+      else reason = res.reason;
+    }
+    if (cards.length === 0) return { ok: false, reason: reason ?? "No picture" };
+    const node = this.model.node(nodeId);
+    if (this.sheet !== sheet || !node || !this.canHaveSideImages(nodeId)) return { ok: false, reason: "Target topic is no longer open" };
+    for (const card of cards) if (!sheet.attachments.some((a) => a.id === card.id)) sheet.attachments.push({ ...card });
+    const list = [...sideImages(node.style), ...cards.map((c) => this.newSideImage(c.id, side, at))];
+    this.applySideStyles([[node, withSides(node.style, list)]]);
+    this.selectSideImage(nodeId, list.length - 1);
+    trace.applied("side-image:add", { nodeId, side, count: cards.length });
+    return { ok: true };
+  }
+
+  /** Carry a picture from inside a topic (an edge slot or a grid cell) onto a border. */
+  moveToSide(from: { nodeId: string; slot: ImageSlot } | { nodeId: string; cell: number }, toId: string, side: ImageSlot, at: number): void {
+    const source = this.model.node(from.nodeId), target = this.model.node(toId);
+    if (!source || !target || !this.canHaveSideImages(toId)) return trace.ignored("side-image:move-in", "no target", { toId });
+    let id: string | undefined;
+    let left: Style;
+    if ("slot" in from) {
+      const key = slotKey(from.slot);
+      id = source.style[key];
+      left = { ...source.style };
+      delete left[key];
+    } else {
+      const g = source.style.gallery;
+      const items = this.galleryItems(from.nodeId);
+      id = items[from.cell]?.id;
+      if (!g || !id) return trace.ignored("side-image:move-in", "no picture in that cell", { ...from });
+      if (g.chart) items[from.cell] = { ...items[from.cell], id: "" };
+      else if (!g.masonry) items.splice(from.cell, 1);
+      const rest = g.masonry ? removeTile(items, from.cell) : items;
+      left = { ...source.style, gallery: rest.length > 0 ? { ...g, items: rest } : undefined };
+    }
+    if (!id) return trace.ignored("side-image:move-in", "no picture there", { nodeId: from.nodeId });
+    const base = source.id === target.id ? left : target.style;
+    const list = [...sideImages(base), this.newSideImage(id, side, at)];
+    const next = withSides(base, list);
+    this.applySideStyles(source.id === target.id ? [[target, next]] : [[source, left], [target, next]]);
+    this.selectSideImage(toId, list.length - 1);
+    trace.applied("side-image:move-in", { from: source.id, to: toId, side });
+  }
+
+  private sideDrag: {
+    from: { nodeId: string; index: number };
+    item: SideImage;
+    /** Every topic the drag has written to, with its style before the press. */
+    originals: Map<string, Style>;
+    to: { nodeId: string; side: ImageSlot; at: number } | null;
+  } | null = null;
+
+  beginSideImageDrag(nodeId: string, index: number): void {
+    const node = this.model.node(nodeId);
+    const item = node ? sideImages(node.style)[index] : undefined;
+    if (!node || !item) return trace.ignored("side-image:drag", "no such picture", { nodeId, index });
+    this.sideDrag = { from: { nodeId, index }, item, originals: new Map([[nodeId, node.style]]), to: { nodeId, side: item.side, at: item.at } };
+  }
+
+  /**
+   * The dragged picture hangs at `to` right now, or is in the air (null).
+   * Ephemeral: no op until the release. Topics are laid out again only when
+   * the picture changes the room they need.
+   */
+  setSideImageDraft(to: { nodeId: string; side: ImageSlot; at: number } | null): void {
+    const d = this.sideDrag;
+    if (!d) return;
+    const touched = new Set([...d.originals.keys(), ...(to ? [to.nodeId] : [])]);
+    const before = this.sideRoomKey(touched);
+    for (const [id, style] of d.originals) {
+      const n = this.model.node(id);
+      if (n) n.style = style;
+    }
+    const source = this.model.node(d.from.nodeId);
+    if (!source) return;
+    source.style = withSides(source.style, sideImages(source.style).filter((_, i) => i !== d.from.index));
+    const target = to ? this.model.node(to.nodeId) : undefined;
+    if (to && target) {
+      if (!d.originals.has(target.id)) d.originals.set(target.id, target.style);
+      target.style = withSides(target.style, [...sideImages(target.style), { ...d.item, side: to.side, at: to.at }]);
+    }
+    d.to = to && target ? to : null;
+    this.setSelectionTarget(target ? { kind: "sideImage", nodeId: target.id, index: sideImages(target.style).length - 1 } : { kind: "none" });
+    if (this.sideRoomKey(touched) !== before) {
+      this.onSoftMove?.();
+      this.applyLayoutTraced(false);
+    }
+    this.notify();
+  }
+
+  /** What the layout reads of these topics' border pictures. */
+  private sideRoomKey(ids: Iterable<string>): string {
+    const resolve = imageResolver(this.sheet);
+    const parts: number[] = [];
+    for (const id of ids) {
+      const n = this.model.node(id);
+      if (!n) continue;
+      const size = measureNode(n, this.measurer, resolve);
+      for (const o of [sideOutsets(size, n, resolve), connectorCovers(size, n, resolve)]) parts.push(o.left, o.right, o.top, o.bottom);
+    }
+    return parts.join();
+  }
+
+  /** Release: hang it where it is, or put it back when it is in the air. */
+  commitSideImageDrag(): void {
+    const d = this.sideDrag;
+    if (!d) return;
+    if (!d.to) return this.cancelSideImageDrag();
+    this.sideDrag = null;
+    const ops: Op[] = [];
+    for (const [id, prev] of d.originals) {
+      const n = this.model.node(id);
+      if (n && !sameStyle(n.style, prev)) ops.push(makeOp<Op & { type: "setStyle" }>("setStyle", { id, style: { ...n.style }, prev }));
+    }
+    if (ops.length === 0) return this.notify();
+    this.onSoftMove?.();
+    this.execOps(ops);
+    this.settleLayoutNow();
+    trace.applied("side-image:move", { from: d.from.nodeId, to: d.to.nodeId, side: d.to.side });
+  }
+
+  cancelSideImageDrag(): void {
+    const d = this.sideDrag;
+    this.sideDrag = null;
+    if (!d) return;
+    // A plain click on the picture moved nothing.
+    if ([...d.originals].every(([id, style]) => this.model.node(id)?.style === style)) return;
+    this.onSoftMove?.();
+    for (const [id, style] of d.originals) {
+      const n = this.model.node(id);
+      if (n) n.style = style;
+    }
+    this.setSelectionTarget({ kind: "sideImage", ...d.from });
+    this.settleLayoutNow();
+  }
+
+  /** Live width of a border picture; beginImageResize / commitImageResize bracket it. */
+  setSideImageWidthDraft(nodeId: string, index: number, width: number): void {
+    const node = this.model.node(nodeId);
+    const list = node ? sideImages(node.style) : [];
+    if (!node || !list[index]) return;
+    const w = Math.max(SIDE_IMAGE_MIN, Math.min(SIDE_IMAGE_MAX, Math.round(width)));
+    if (list[index].w === w) return;
+    node.style = withSides(node.style, list.map((s, i) => (i === index ? { ...s, w } : s)));
+    this.scheduleLayout(false);
+    this.notify();
+  }
+
   /**
    * Attach an image that arrived as a FILE on a paste event.
    *
@@ -6663,6 +6876,7 @@ export class EditorStore {
       | { kind: "gallery"; nodeId: string; at: number; col?: number }
       | { kind: "freeform"; nodeId: string; x: number; y: number }
       | { kind: "topic"; nodeId: string; side: ImageSlot }
+      | { kind: "border"; nodeId: string; side: ImageSlot; at: number }
       | { kind: "canvas"; x: number; y: number },
   ): Promise<{ ok: boolean; reason?: string }> {
     const fetcher = this.webFetch ?? resolveFetcher();
@@ -6711,6 +6925,10 @@ export class EditorStore {
     if (target.kind === "freeform") {
       await this.addFreeformImageFile(target.nodeId, file, target.x, target.y);
       return { ok: true };
+    }
+    if (target.kind === "border") {
+      const res = await this.attachSideImageFiles(target.nodeId, [file], target.side, target.at);
+      return res.ok ? { ok: true } : fail(res.reason ?? "Could not import the picture");
     }
     if (target.kind === "topic") {
       const res = await this.attachImageFile(target.nodeId, file, target.side);
@@ -7683,10 +7901,12 @@ export class EditorStore {
     const pruned = this.topmostIds([...new Set(ids.flatMap((id) => [id, ...this.diagramFollowers(id)]))]);
     let roots = pruned;
     let nodes = [...new Set(pruned.flatMap((id) => this.model.subtreeIds(id)))].map((id) => this.model.requireNode(id));
-    const imageNode = this.state.imageSel ? this.model.node(this.state.imageSel) : undefined;
+    const side = this.state.sideSel;
+    const imageNode = this.state.imageSel ? this.model.node(this.state.imageSel) : side ? this.model.node(side.nodeId) : undefined;
+    const sideItem = side && imageNode ? sideImages(imageNode.style)[side.index] : undefined;
     const cell = this.state.gallerySel;
     const source = imageNode ?? (cell ? this.model.node(cell.nodeId) : undefined);
-    const imageId = imageNode ? imageNode.style[slotKey(this.state.imageSlot ?? "top")] : cell ? source?.style.gallery?.items[cell.index]?.id : undefined;
+    const imageId = sideItem ? sideItem.id : imageNode ? imageNode.style[slotKey(this.state.imageSlot ?? "top")] : cell ? source?.style.gallery?.items[cell.index]?.id : undefined;
     if (source && imageId) {
       const caption = cell ? source.style.gallery?.items[cell.index]?.caption ?? "" : "";
       nodes = [{ ...source, id: "clipboard-image", type: "subtopic", parentId: null, childrenIds: [], title: caption, titleRuns: [{ text: caption }], notes: "", task: null, labels: [], markers: [],
@@ -8085,10 +8305,11 @@ export class EditorStore {
     // its own (copySelection), and its topic stays selected underneath — so
     // deleting "the selection" here would delete the whole topic.
     const s = this.state;
-    const what = s.gallerySel ? "cell" : s.imageSel ? "image" : "topics";
+    const what = s.gallerySel ? "cell" : s.imageSel ? "image" : s.sideSel ? "side" : "topics";
     await this.copySelection();
     if (what === "cell") this.deleteSelectedGalleryCell();
     else if (what === "image") this.deleteSelectedImage();
+    else if (what === "side") this.deleteSelectedSideImage();
     else this.deleteSelection();
   }
 
@@ -9335,12 +9556,18 @@ export class EditorStore {
     // needed only when the canvas grew to fit it (the debounced one follows
     // either way). It used to run on every single stroke.
     const after = this.model.node(canvasId)?.style;
-    if (after && (after.width !== before.w || after.height !== before.h)) this.settleLayoutNow();
+    if (after?.freeform && (after.width !== before.w || after.height !== before.h)) this.settleLayoutNow();
+  }
+
+  /** A freeform canvas, or a topic of the map: both take the pen. */
+  canInk(id: string): boolean {
+    const n = this.model.node(id);
+    return !!n && (!!n.style.freeform || canInkTopic(this.sheet, id));
   }
 
   addInkStroke(canvasId: string, stroke: InkStroke): void {
     const node = this.model.node(canvasId);
-    if (!node?.style.freeform) return trace.ignored("ink:add", "not a freeform canvas", { canvasId });
+    if (!node || !this.canInk(canvasId)) return trace.ignored("ink:add", "neither a canvas nor a map topic", { canvasId });
     if (stroke.path.length < 2) return trace.ignored("ink:add", "stroke has no samples", { canvasId });
     trace.applied("ink:add", { canvasId, samples: stroke.path.length / 2 });
     this.setCanvasInk(canvasId, [...inkStrokes(node.style), stroke]);
@@ -9348,7 +9575,7 @@ export class EditorStore {
 
   eraseInkStrokes(canvasId: string, erased: ReadonlySet<InkStroke>): void {
     const node = this.model.node(canvasId);
-    if (!node?.style.freeform || erased.size === 0) return trace.ignored("ink:erase", "nothing touched", { canvasId });
+    if (!node || erased.size === 0) return trace.ignored("ink:erase", "nothing touched", { canvasId });
     trace.applied("ink:erase", { canvasId, strokes: erased.size });
     this.setCanvasInk(canvasId, inkStrokes(node.style).filter((s) => !erased.has(s)));
   }

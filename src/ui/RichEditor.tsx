@@ -22,7 +22,7 @@ import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary";
 import { RichTextPlugin } from "@lexical/react/LexicalRichTextPlugin";
 import { ListPlugin } from "@lexical/react/LexicalListPlugin";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
-import { $getRoot, $getSelection, $isTextNode, COMMAND_PRIORITY_HIGH, FORMAT_TEXT_COMMAND, INSERT_TAB_COMMAND, PASTE_COMMAND, type LexicalEditor, type TextFormatType } from "lexical";
+import { $getRoot, $getSelection, COMMAND_PRIORITY_HIGH, FORMAT_TEXT_COMMAND, INSERT_TAB_COMMAND, PASTE_COMMAND, type LexicalEditor, type TextFormatType } from "lexical";
 import { HeadingNode } from "@lexical/rich-text";
 import { ListItemNode, ListNode } from "@lexical/list";
 import { useStore } from "../editor/context";
@@ -31,6 +31,7 @@ import type { MindNode, TextRun } from "../core/types";
 import { nodeRuns } from "../core/text";
 import { BLOCK_GAP_FACTOR, BULLET_WIDTH_EM, CHART_SLOT_ALPHA, FONT_STACK, GALLERY_CAPTION_LINE_H, GALLERY_CAPTION_SIZE, imageResolver, LINE_HEIGHT_FACTOR, positionedImageSlots, TEXT_INSET } from "../layout/measure";
 import { getAssetStore } from "../persist/assets";
+import { applyTextColor, TextTools } from "./TextTools";
 import { trace } from "../dev/trace";
 import { firstImageFile } from "../editor/externalImage";
 import { editorStateToRuns, runsToParagraphNodes, setEditorRuns } from "./lexicalRuns";
@@ -208,10 +209,12 @@ export function RichEditor({
             ErrorBoundary={LexicalErrorBoundary}
           />
         </div>
+        <SelectionTools base={ns.fontSize ?? 14} textColor={colors?.text ?? "#1a1a1a"} />
         <ListPlugin />
         <DraftSyncPlugin store={store} node={node} />
         <PasteSanitizerPlugin onImage={(file) => void store.pasteImageFile(file, node.id)} />
         <KeysPlugin store={store} />
+        <CaretInViewPlugin store={store} />
       </LexicalComposer>
     </div>
   );
@@ -326,6 +329,53 @@ function KeysPlugin({ store }: { store: EditorStore }): null {
       if (prev) prev.removeEventListener("keydown", handler, true);
       if (root) root.addEventListener("keydown", handler, true);
     });
+  }, [editor, store]);
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Caret in view: typing or moving the caret past the edge of the map pans the
+// camera. Only the keyboard does it: opening a topic must not move the map.
+// ---------------------------------------------------------------------------
+
+const CARET_MARGIN = 24;
+
+function CaretInViewPlugin({ store }: { store: EditorStore }): null {
+  const [editor] = useLexicalComposerContext();
+  useEffect(() => {
+    let frame = 0;
+    const follow = (): void => {
+      const root = editor.getRootElement();
+      const sel = window.getSelection();
+      const area = root?.closest(".canvas-wrap")?.getBoundingClientRect();
+      if (!root || !area || !sel?.focusNode || !root.contains(sel.focusNode)) return;
+      const range = document.createRange();
+      range.setStart(sel.focusNode, sel.focusOffset);
+      let r = range.getBoundingClientRect();
+      // An empty line has no text to measure: take the line itself.
+      if (r.height === 0) {
+        const at = sel.focusNode;
+        const el = at.childNodes[sel.focusOffset] ?? at;
+        r = (el instanceof Element && el.tagName !== "BR" ? el : el.parentElement ?? root).getBoundingClientRect();
+      }
+      const past = (lo: number, hi: number, min: number, max: number): number =>
+        lo < min + CARET_MARGIN ? min + CARET_MARGIN - lo : hi > max - CARET_MARGIN ? max - CARET_MARGIN - hi : 0;
+      const dx = past(r.left, r.left, area.left, area.right), dy = past(r.top, r.bottom, area.top, area.bottom);
+      if (dx !== 0 || dy !== 0) store.panBy(dx, dy);
+    };
+    const later = (e: Event): void => {
+      if (e instanceof KeyboardEvent && ["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
+      cancelAnimationFrame(frame);
+      // Two frames: Lexical has applied the key and the box has its new size.
+      frame = requestAnimationFrame(() => { frame = requestAnimationFrame(follow); });
+    };
+    const off = editor.registerRootListener((root, prev) => {
+      for (const type of ["keydown", "input"]) {
+        prev?.removeEventListener(type, later);
+        root?.addEventListener(type, later);
+      }
+    });
+    return () => { cancelAnimationFrame(frame); off(); };
   }, [editor, store]);
   return null;
 }
@@ -558,14 +608,14 @@ function Toolbar(): JSX.Element {
         title="Text color"
         defaultValue="#d43a3a"
         onMouseDown={(e) => e.preventDefault()}
-        onChange={(e) => applyColor(editor, e.target.value)}
+        onChange={(e) => applyTextColor(editor, e.target.value)}
       />
       <button
         type="button"
         title="Clear color"
         onMouseDown={(e) => {
           e.preventDefault();
-          clearColor(editor);
+          applyTextColor(editor, null);
         }}
       >
         <span style={{ textDecoration: "line-through" }}>A</span>
@@ -574,24 +624,10 @@ function Toolbar(): JSX.Element {
   );
 }
 
-function applyColor(editor: LexicalEditor, color: string): void {
-  editor.update(() => {
-    const sel = $getSelection();
-    if (!sel) return;
-    for (const n of sel.getNodes()) {
-      if ($isTextNode(n)) n.setStyle(`color: ${color}`);
-    }
-  });
-}
-
-function clearColor(editor: LexicalEditor): void {
-  editor.update(() => {
-    const sel = $getSelection();
-    if (!sel) return;
-    for (const n of sel.getNodes()) {
-      if ($isTextNode(n)) n.setStyle("");
-    }
-  });
+/** Size handle and colour wheel round the selected text. */
+function SelectionTools({ base, textColor }: { base: number; textColor: string }): JSX.Element {
+  const [editor] = useLexicalComposerContext();
+  return <TextTools editor={editor} base={base} textColor={textColor} />;
 }
 
 // Re-export the run type so callers stay type-safe.

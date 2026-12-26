@@ -1,5 +1,5 @@
 import { topicClipboardFromHtml } from "../editor/topicClipboard";
-import { FREEFORM_HEADER, freeformOwner, isBarePicture, isDiagramPage, isFreeTransform } from "../core/freeform";
+import { canInkTopic, FREEFORM_HEADER, freeformOwner, isBarePicture, isDiagramPage, isFreeTransform } from "../core/freeform";
 import { appendInkSample, inkStrokeHit, inkStrokes } from "../core/ink";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as RMouseEvent, type PointerEvent as RPointerEvent } from "react";
 import { useStore } from "../editor/context";
@@ -19,6 +19,8 @@ import { masonryDropAt, resizeTile, tileEdgesAt, tileSpan, type TileEdges } from
 import { createCanvasTextMeasurer, chartGrowDelta, chartGrowPitch, chartSlotIndex, GALLERY_CAPTION_SIZE, galleryInsertIndex, GROUP_LABEL_FONT, MAX_IMAGE_W, minTopicWidth } from "../layout/measure";
 import { isDescendantOf } from "../core/tree";
 import { slotKey } from "../core/ops";
+import { defaultSideWidth, sideDropRect } from "../layout/sideImages";
+import { inkOrigin } from "../layout/inkOrigin";
 import { nearestImageSide } from "./imageDrop";
 import { SHAPE_DRAG_TYPE } from "./ShapeLibrary";
 import { FreeformInsertMenu, type FreeformInsertAt } from "./FreeformInsertMenu";
@@ -67,6 +69,24 @@ function acceptsExternalDrop(dt: DataTransfer): boolean {
 let paintRaf: number | null = null;
 let paintFallback: ReturnType<typeof setTimeout> | null = null;
 let paintPending: (() => void) | null = null;
+
+type Placements = Map<string, { x: number; y: number }>;
+
+/** How long topics take to glide when a picture on a border needs room. */
+const GLIDE_MS = 280;
+
+/** Where gliding topics are shown at `now`: slow at both ends, no jerk. */
+function glidePositions(glide: { start: number; from: Placements; to: Placements | null }, now: number): Placements {
+  if (!glide.to) return glide.from;
+  const t = Math.max(0, Math.min(1, (now - glide.start) / GLIDE_MS));
+  const k = t * t * (3 - 2 * t);
+  const out: Placements = new Map();
+  for (const [id, end] of glide.to) {
+    const a = glide.from.get(id) ?? end;
+    out.set(id, { x: a.x + (end.x - a.x) * k, y: a.y + (end.y - a.y) * k });
+  }
+  return out;
+}
 
 function schedulePaint(fn: () => void): void {
   paintPending = fn;
@@ -174,6 +194,8 @@ export function CanvasView(): JSX.Element {
     oldSnap: Map<string, { x: number; y: number; w: number; h: number }>;
     newSnap: Map<string, { x: number; y: number; w: number; h: number }>;
   } | null>(null);
+  /** Topics gliding to a new layout: from where they were shown to where they are. */
+  const glideRef = useRef<{ start: number; rev: number; from: Placements; to: Placements | null } | null>(null);
   const rendererRef = useRef<Renderer | null>(null);
   const sizeRef = useRef({ w: viewSize.w, h: viewSize.h, left: 0, top: 0 });
   const dragRef = useRef<PressTrack>({ startX: 0, startY: 0, lastX: 0, lastY: 0, moved: false });
@@ -226,7 +248,7 @@ export function CanvasView(): JSX.Element {
   // to use — otherwise the fit fires right after a click and the camera
   // "jumps" under the cursor.
   const interactedRef = useRef(false);
-  const ghostRef = useRef<{ imageId: string; x: number; y: number; nodeId: string; side?: ImageSlot } | null>(null);
+  const ghostRef = useRef<NonNullable<RenderState["ghostImage"]> | null>(null);
   // Marquee preview: ids of the topics inside the drag box, live-updated on
   // every move so the canvas can paint the "will be selected" rings (the
   // box itself is a DOM div; the rings need canvas repaints).
@@ -242,6 +264,8 @@ export function CanvasView(): JSX.Element {
   const extDropSideRef = useRef<ImageSlot | null>(null);
   /** Live insertion caret for a gallery cell drag (T25) — see RenderState. */
   const galleryDropRef = useRef<RenderState["galleryDrop"]>(null);
+  /** The border a dragged picture is close to — see RenderState. */
+  const sideDropRef = useRef<RenderState["sideDrop"]>(null);
   /** Live previews of a relationship / chart slider drag — see RenderState. */
   const relDraftRef = useRef<RenderState["relDraft"]>(null);
   const chartGrowRef = useRef<RenderState["chartGrow"]>(null);
@@ -281,6 +305,8 @@ export function CanvasView(): JSX.Element {
       gallerySel: s.gallerySel,
       ghostImage: ghostRef.current,
       galleryDrop: galleryDropRef.current,
+      sideSel: s.sideSel,
+      sideDrop: sideDropRef.current,
       marqueeSel: marqueeSelRef.current,
       relDraft: relDraftRef.current,
       chartGrow: chartGrowRef.current,
@@ -309,6 +335,7 @@ export function CanvasView(): JSX.Element {
       tweenRef.current = null;
     }
     let tweenActive = false;
+    let gliding = false;
     if (tweenRef.current) {
       const tw = tweenRef.current;
       const elapsed = performance.now() - tw.start;
@@ -352,6 +379,33 @@ export function CanvasView(): JSX.Element {
       }
     }
 
+    if (glideRef.current && !tweenActive) {
+      const glide = glideRef.current;
+      const now = performance.now();
+      if (!glide.to || glide.rev !== rev) {
+        // A new layout, maybe mid-glide: carry on from what is on screen.
+        const to = renderer.snapshotPlacements(rs);
+        const same = glide.to && glide.to.size === to.size && [...to].every(([id, p]) => glide.to!.get(id)?.x === p.x && glide.to!.get(id)?.y === p.y);
+        if (glide.to && !same) {
+          glide.from = glidePositions(glide, now);
+          glide.start = now;
+        }
+        glide.to = to;
+        glide.rev = rev;
+      }
+      if (now - glide.start >= GLIDE_MS) glideRef.current = null;
+      else {
+        const at = glidePositions(glide, now);
+        const moved = new Map<string, { x: number; y: number; alpha: number }>();
+        for (const [id, p] of at) {
+          const end = glide.to.get(id)!;
+          if (Math.abs(p.x - end.x) > 0.05 || Math.abs(p.y - end.y) > 0.05) moved.set(id, { x: p.x, y: p.y, alpha: 1 });
+        }
+        gliding = true;
+        if (moved.size > 0) rs.tween = moved;
+      }
+    }
+
     const inkLen = inkDraftRef.current?.stroke.path.length ?? 0;
     const erasedLen = inkErasedRef.current?.size ?? 0;
     const moving = gesture.state.kind === "pan" || wheelZoomRef.current || tweenActive;
@@ -361,7 +415,7 @@ export function CanvasView(): JSX.Element {
     const linksKey = store.sheet.boundaries.some((g) => g.link)
       ? store.sheet.boundaries.filter((g) => g.link && groupShown(g, rs)).map((g) => g.id).join(",")
       : "";
-    const sceneContentKey = `${linksKey}|${rev}|${w}|${h}|${s.theme}|${s.background ?? ""}|${s.grid ?? ""}|0|${s.editingId ?? ""}|${tweenActive ? performance.now() : 0}|${inkLen}|${erasedLen}|${flagsKey}`;
+    const sceneContentKey = `${linksKey}|${rev}|${w}|${h}|${s.theme}|${s.background ?? ""}|${s.grid ?? ""}|0|${s.editingId ?? ""}|${tweenActive || gliding ? performance.now() : 0}|${inkLen}|${erasedLen}|${flagsKey}`;
     const sceneKey = `${s.camera.x}|${s.camera.y}|${s.camera.scale}|${moving ? 1 : 0}|${wheelZoomRef.current ? 1 : 0}|${sceneContentKey}`;
     rs.moving = moving;
     rs.zooming = wheelZoomRef.current;
@@ -372,7 +426,7 @@ export function CanvasView(): JSX.Element {
       lastSceneKeyRef.current = sceneKey;
       renderer.render(rs);
     }
-    if (tweenActive) {
+    if (tweenActive || gliding) {
       schedulePaint(paint);
     }
   }, [store]);
@@ -387,6 +441,7 @@ export function CanvasView(): JSX.Element {
     gesture.to(IDLE_GESTURE, event);
     ghostRef.current = null;
     galleryDropRef.current = null;
+    sideDropRef.current = null;
     marqueeSelRef.current = null;
     relDraftRef.current = null;
     chartGrowRef.current = null;
@@ -409,7 +464,8 @@ export function CanvasView(): JSX.Element {
     else if (g.kind === "resize-item") store.cancelItemResize();
     else if (g.kind === "transform-topic") store.cancelTopicTransform();
     else if (g.kind === "rotate-item") store.cancelItemRotate();
-    else if (g.kind === "resize-image") store.cancelImageResize();
+    else if (g.kind === "resize-image" || g.kind === "resize-side-image") store.cancelImageResize();
+    else if (g.kind === "slide-side-image") store.cancelSideImageDrag();
     else if (g.kind === "resize-tile") {
       store.cancelImageResize();
       store.selectGalleryCell(g.nodeId, g.index);
@@ -453,6 +509,13 @@ export function CanvasView(): JSX.Element {
       setVisualTick((t) => t + 1);
       schedule();
     });
+    store.onSoftMove = () => {
+      if (!getVisualFlags().animateCollapse) return;
+      const now = performance.now();
+      const glide = glideRef.current;
+      const from = glide?.to ? glidePositions(glide, now) : renderer.snapshotPlacements(renderStateRef.current());
+      glideRef.current = { start: now, rev: store.revision, from, to: null };
+    };
     store.onBeforeCollapse = (id) => {
       if (!getVisualFlags().animateCollapse) return;
       const { w, h } = sizeRef.current;
@@ -852,8 +915,16 @@ export function CanvasView(): JSX.Element {
   const inkCanvasAt = (wx: number, wy: number): string | null => {
     const renderer = rendererRef.current!;
     const rs = currentRenderState();
-    const hit = renderer.hitTest(rs, wx, wy);
+    // A mark may start just off a topic: a ring round a word at its edge does.
+    const off = 10 / store.getSnapshot().camera.scale;
+    let hit = renderer.hitTest(rs, wx, wy);
+    for (const [dx, dy] of [[off, 0], [-off, 0], [0, off], [0, -off]]) {
+      if (hit) break;
+      const near = renderer.hitTest(rs, wx + dx, wy + dy);
+      if (near && canInkTopic(store.sheet, near)) hit = near;
+    }
     if (!hit) return null;
+    if (canInkTopic(store.sheet, hit)) return hit;
     const canvasId = store.doc.node(hit)?.style.freeform ? hit : freeformOwner(store.sheet, hit);
     const rect = canvasId ? renderer.nodeWorldRect(rs, canvasId) : null;
     return canvasId && rect && wy >= rect.y + FREEFORM_HEADER ? canvasId : null;
@@ -1114,16 +1185,18 @@ export function CanvasView(): JSX.Element {
     if ((s.mode === "ink" || eraserEnd) && !s.relFrom) {
       const canvasId = inkCanvasAt(world.x, world.y);
       if (canvasId) {
-        const rect = renderer.nodeWorldRect(rs, canvasId)!;
         if (s.editingId) store.commitEdit();
+        const o = inkOrigin(renderer.nodeWorldRect(currentRenderState(), canvasId)!, store.doc.node(canvasId)!, imageResolver(store.sheet));
         if (eraserEnd || s.ink.tool === "eraser") {
-          const g: CanvasGesture & { kind: "ink-erase" } = { kind: "ink-erase", canvasId, originX: rect.x, originY: rect.y, erased: new Set() };
+          const g: CanvasGesture & { kind: "ink-erase" } = { kind: "ink-erase", canvasId, originX: o.x, originY: o.y, erased: new Set() };
           gesture.to(g, "pointerdown");
           inkErasedRef.current = g.erased;
           eraseAt(g, world.x, world.y);
         } else {
-          const stroke = { path: [] as number[], width: s.ink.width, ...(s.ink.color ? { color: s.ink.color } : {}) };
-          const g: CanvasGesture & { kind: "ink-stroke" } = { kind: "ink-stroke", canvasId, originX: rect.x, originY: rect.y, stroke };
+          const stroke = s.ink.tool === "marker"
+            ? { path: [] as number[], width: s.ink.markWidth, color: s.ink.markColor, mark: true }
+            : { path: [] as number[], width: s.ink.width, ...(s.ink.color ? { color: s.ink.color } : {}) };
+          const g: CanvasGesture & { kind: "ink-stroke" } = { kind: "ink-stroke", canvasId, originX: o.x, originY: o.y, stroke };
           gesture.to(g, "pointerdown");
           inkDraftRef.current = { canvasId, stroke };
           writeAt(g, world.x, world.y);
@@ -1255,6 +1328,31 @@ export function CanvasView(): JSX.Element {
       store.select(resizeHit.id, { additive: false });
       setResizeHover(false);
       trace.applied("pointerdown:resize", { id: resizeHit.id, side: resizeHit.side, wasEditing });
+      return;
+    }
+
+    // A picture on a topic's border: outside the box, so nothing else claims
+    // the point. Its corner resizes it, the rest slides it along the border.
+    if (!s.relFrom && s.sideSel && renderer.hitTestSideResize(rs, world.x, world.y)) {
+      const r = renderer.sideImageRect(rs, s.sideSel.nodeId, s.sideSel.index)!;
+      gesture.to({
+        kind: "resize-side-image", nodeId: s.sideSel.nodeId, index: s.sideSel.index, startWorldX: world.x, startWorldY: world.y,
+        startWidth: r.w, aspect: r.w / r.h, signX: r.item.side === "left" ? -1 : 1, signY: r.item.side === "top" ? -1 : 1,
+      }, "pointerdown");
+      store.beginImageResize(s.sideSel.nodeId);
+      trace.applied("pointerdown:side-image-resize", { id: s.sideSel.nodeId, index: s.sideSel.index });
+      return;
+    }
+    const sideHit = s.relFrom ? null : renderer.hitTestSideImage(rs, world.x, world.y);
+    if (sideHit) {
+      const r = sideHit.rect;
+      store.selectSideImage(sideHit.nodeId, sideHit.index);
+      gesture.to({
+        kind: "slide-side-image", nodeId: sideHit.nodeId, index: sideHit.index, imageId: r.item.id,
+        grabX: world.x - r.x - r.w / 2, grabY: world.y - r.y - r.h / 2, w: r.w, h: r.h, on: { nodeId: sideHit.nodeId, side: r.item.side },
+      }, "pointerdown");
+      store.beginSideImageDrag(sideHit.nodeId, sideHit.index);
+      trace.applied("pointerdown:side-image", { id: sideHit.nodeId, index: sideHit.index });
       return;
     }
 
@@ -1631,6 +1729,14 @@ export function CanvasView(): JSX.Element {
       const rs = currentRenderState();
       const src = store.doc.node(gs.from.nodeId);
       const imageId = src?.style.gallery?.items[gs.from.index]?.id ?? null;
+      sideDropRef.current = imageId ? sideDropAt(world.x, world.y, imageId) : null;
+      if (sideDropRef.current) {
+        gs.to = null;
+        galleryDropRef.current = null;
+        ghostRef.current = null;
+        schedule();
+        return;
+      }
       const hit = rendererRef.current!.hitTest(rs, world.x, world.y);
       if (hit) {
         const moving = src?.style.gallery?.items[gs.from.index];
@@ -1655,12 +1761,52 @@ export function CanvasView(): JSX.Element {
       store.setGalleryTileDraft(gs.nodeId, next.items, next.index);
       return;
     }
+    if (gs.kind === "resize-side-image") {
+      const world = screenToWorld(s0.camera, sizeRef.current.w, sizeRef.current.h, x, y);
+      const byX = (world.x - gs.startWorldX) * gs.signX, byY = (world.y - gs.startWorldY) * gs.signY * gs.aspect;
+      store.setSideImageWidthDraft(gs.nodeId, gs.index, gs.startWidth + (Math.abs(byX) >= Math.abs(byY) ? byX : byY));
+      return;
+    }
+    if (gs.kind === "slide-side-image") {
+      if (!drag.moved && Math.hypot(x - drag.startX, y - drag.startY) < 4) return;
+      drag.moved = true;
+      const world = screenToWorld(s0.camera, sizeRef.current.w, sizeRef.current.h, x, y);
+      const renderer = rendererRef.current!;
+      const rs = currentRenderState();
+      const upright = gs.on?.side === "left" || gs.on?.side === "right";
+      const spot = renderer.sideTargetAt(rs, world.x, world.y, gs.on ? { nodeId: gs.on.nodeId, depth: upright ? gs.w : gs.h } : undefined);
+      const box = spot ? renderer.nodeWorldRect(rs, spot.nodeId) : null;
+      if (spot && box) {
+        // The picture's centre slides, not the point it was grabbed at.
+        const along = spot.side === "left" || spot.side === "right" ? (world.y - gs.grabY - box.y) / box.h : (world.x - gs.grabX - box.x) / box.w;
+        const at = Math.max(0, Math.min(1, along));
+        gs.on = { nodeId: spot.nodeId, side: spot.side };
+        sideDropRef.current = { ...gs.on, at };
+        ghostRef.current = null;
+        store.setSideImageDraft({ ...gs.on, at });
+      } else {
+        gs.on = null;
+        sideDropRef.current = null;
+        ghostRef.current = { imageId: gs.imageId, x: world.x - gs.grabX, y: world.y - gs.grabY, nodeId: gs.nodeId, w: gs.w };
+        store.setSideImageDraft(null);
+      }
+      schedule();
+      return;
+    }
     if (gs.kind === "move-image") {
       if (!drag.moved && Math.hypot(x - drag.startX, y - drag.startY) < 4) return;
       drag.moved = true;
       const s = store.getSnapshot();
       const world = screenToWorld(s.camera, sizeRef.current.w, sizeRef.current.h, x, y);
       const rs = currentRenderState();
+      const carried = store.doc.node(gs.nodeId)?.style[slotKey(gs.slot)];
+      sideDropRef.current = carried ? sideDropAt(world.x, world.y, carried) : null;
+      if (sideDropRef.current) {
+        ghostRef.current = null;
+        store.setDrop({ mode: "none", nodeId: gs.nodeId });
+        schedule();
+        return;
+      }
       const srcNode = store.doc.node(gs.nodeId);
       // The dragged bitmap is the one from the grabbed slot — with side
       // images a node may hold several, and the ghost must follow the one
@@ -1713,6 +1859,10 @@ export function CanvasView(): JSX.Element {
       const tile = rh || ih ? null : tileEdgeAt(w.x, w.y);
       const hoverHit = rh || ih ? null : (renderer?.hitTest(rs, w.x, w.y) ?? null);
       const overTab = !!renderer && (!hoverHit || !!store.doc.node(hoverHit)?.style.freeform) && !!renderer.hitTestGroupTab(rs, w.x, w.y);
+      const sideRect = s0.sideSel && renderer ? renderer.sideImageRect(rs, s0.sideSel.nodeId, s0.sideSel.index) : null;
+      const overSide = !renderer || hoverHit ? null
+        : sideRect && renderer.hitTestSideResize(rs, w.x, w.y) ? ((sideRect.item.side === "left") !== (sideRect.item.side === "top") ? "nesw-resize" : "nwse-resize")
+        : renderer.hitTestSideImage(rs, w.x, w.y) ? "grab" : null;
       setHandleCursor(
         canvasCorner ? (
           canvasCorner.rotate ? "grab"
@@ -1724,7 +1874,7 @@ export function CanvasView(): JSX.Element {
         : slider ? (slider.grow === "col" ? "ew-resize" : "ns-resize")
         : overTab ? "grab"
         : tile ? tileCursor(tile)
-        : null,
+        : overSide,
       );
       setImgResizeHover(!!ih);
       store.setHover(hoverHit);
@@ -1850,6 +2000,7 @@ export function CanvasView(): JSX.Element {
     // The previews are read first: ending the gesture clears them.
     const draft = relDraftRef.current;
     const live = chartGrowRef.current;
+    const border = sideDropRef.current;
     endGesture("pointerup");
     if (gs.kind === "ink-stroke") return store.addInkStroke(gs.canvasId, gs.stroke);
     if (gs.kind === "ink-erase") return store.eraseInkStrokes(gs.canvasId, gs.erased);
@@ -1920,7 +2071,8 @@ export function CanvasView(): JSX.Element {
       if (ids.length > 0) store.selectMany(ids, { additive: e.shiftKey || e.ctrlKey || e.metaKey });
       return;
     }
-    if (gs.kind === "resize-image") return store.commitImageResize();
+    if (gs.kind === "resize-image" || gs.kind === "resize-side-image") return store.commitImageResize();
+    if (gs.kind === "slide-side-image") return drag.moved ? store.commitSideImageDrag() : store.cancelSideImageDrag();
     if (gs.kind === "resize-tile") return store.commitGalleryTile(gs.nodeId);
     if (gs.kind === "resize-topic") return store.commitResize();
     if (gs.kind === "resize-freeform") return store.commitCanvasResize();
@@ -1932,13 +2084,15 @@ export function CanvasView(): JSX.Element {
     // threshold in pointermove is what separates "grabbed it" from "clicked
     // near it", exactly as for the slot images.
     if (gs.kind === "move-cell") {
-      if (drag.moved && gs.to) store.moveGalleryCellTo(gs.from.nodeId, gs.from.index, gs.to.nodeId, gs.to.index, gs.to.col);
+      if (drag.moved && border) store.moveToSide({ nodeId: gs.from.nodeId, cell: gs.from.index }, border.nodeId, border.side, border.at);
+      else if (drag.moved && gs.to) store.moveGalleryCellTo(gs.from.nodeId, gs.from.index, gs.to.nodeId, gs.to.index, gs.to.col);
       return;
     }
     // Image move dropped: assign the image to the highlighted node. A plain
     // click (no move) only leaves the image selected — never moves it.
     if (gs.kind === "move-image") {
-      if (drag.moved) {
+      if (drag.moved && border) store.moveToSide({ nodeId: gs.nodeId, slot: gs.slot }, border.nodeId, border.side, border.at);
+      else if (drag.moved) {
         const drop = store.getSnapshot().drop;
         if (drop && drop.mode !== "none" && drop.nodeId !== gs.nodeId) {
           if (store.doc.node(drop.nodeId)?.style.freeform) {
@@ -2082,7 +2236,8 @@ export function CanvasView(): JSX.Element {
     if (store.getSnapshot().editingId) return; // the editor owns right-click (paste etc.)
     const s = store.getSnapshot();
     const world = screenToWorld(s.camera, sizeRef.current.w, sizeRef.current.h, x, y);
-    const hit = rendererRef.current?.hitTest(currentRenderState(), world.x, world.y) ?? null;
+    const hit = rendererRef.current?.hitTest(currentRenderState(), world.x, world.y)
+      ?? rendererRef.current?.hitTestSideImage(currentRenderState(), world.x, world.y)?.nodeId ?? null;
     // A group's line, title tab, or interior answers with the group's menu
     // when no mind-map topic itself was right-clicked.
     const groupHit = rendererRef.current?.hitTestGroup(currentRenderState(), world.x, world.y, { includeInterior: true }) ?? null;
@@ -2274,6 +2429,8 @@ export function CanvasView(): JSX.Element {
       gallerySel: s.gallerySel,
       ghostImage: ghostRef.current,
       galleryDrop: galleryDropRef.current,
+      sideSel: s.sideSel,
+      sideDrop: sideDropRef.current,
       marqueeSel: marqueeSelRef.current,
       relDraft: relDraftRef.current,
       chartGrow: chartGrowRef.current,
@@ -2281,6 +2438,19 @@ export function CanvasView(): JSX.Element {
       inkDraft: inkDraftRef.current,
       inkErased: inkErasedRef.current,
     };
+  };
+
+  const renderStateRef = useRef(currentRenderState);
+  renderStateRef.current = currentRenderState;
+
+  /** The border a dragged picture is close to, with the picture's outline; null away from any. */
+  const sideDropAt = (wx: number, wy: number, imageId?: string, natural?: { w: number; h: number }): RenderState["sideDrop"] => {
+    const spot = rendererRef.current?.sideTargetAt(currentRenderState(), wx, wy) ?? null;
+    if (!spot) return null;
+    const pic = natural ?? store.sheet.attachments.find((a) => a.id === imageId);
+    const w = defaultSideWidth(pic?.w ?? 0, pic?.h ?? 0);
+    const h = pic && pic.w > 0 ? (w * pic.h) / pic.w : w;
+    return { ...spot, preview: { w, h, imageId } };
   };
 
   // -------------------------------------------------------------------------
@@ -2295,6 +2465,7 @@ export function CanvasView(): JSX.Element {
     // The caret was only shown because a drag was over a gallery; it must not
     // outlive the drag (dragleave, or the drop itself).
     galleryDropRef.current = null;
+    sideDropRef.current = null;
     schedule();
     setExtGhostSrc(null);
   }, [schedule]);
@@ -2451,6 +2622,7 @@ export function CanvasView(): JSX.Element {
               : gesture.state.corner === "w" || gesture.state.corner === "e" ? "ew-resize"
               : gesture.state.corner === "nw" || gesture.state.corner === "se" ? "nwse-resize" : "nesw-resize"
             )
+            : gesture.state.kind === "slide-side-image" ? "grabbing"
             : gesture.state.kind === "resize-tile" ? tileCursor(gesture.state)
             : handleCursor ? handleCursor
             : imgResizeHover || gesture.state.kind === "resize-image"
@@ -2531,7 +2703,10 @@ export function CanvasView(): JSX.Element {
           // indicator a cell drag uses (the drop lands BETWEEN pictures, so an
           // edge-slot preview would point at the wrong place). The ghost image
           // keeps following the cursor; the caret is the promise.
-          const isGallery = !!hit && !!store.doc.node(hit)?.style.gallery;
+          const natural = extGhostElRef.current;
+          sideDropRef.current = sideDropAt(world.x, world.y, undefined, natural?.naturalWidth ? { w: natural.naturalWidth, h: natural.naturalHeight } : undefined);
+          const border = sideDropRef.current;
+          const isGallery = !border && !!hit && !!store.doc.node(hit)?.style.gallery;
           if (isGallery) {
             galleryDropRef.current = galleryDropAt(hit!, world.x, world.y);
             // hover may not change between dragover events, so the repaint
@@ -2539,12 +2714,25 @@ export function CanvasView(): JSX.Element {
             schedule();
           } else {
             galleryDropRef.current = null;
+            schedule();
           }
           // Over a node (not a gallery) the ghost SNAPS onto the slot the
           // cursor is nearest to — the exact rect the image will occupy on
           // drop. Elsewhere it keeps following the cursor.
           const el = extGhostElRef.current;
           const rect = canvasRef.current!.getBoundingClientRect();
+          const box = border ? rendererRef.current?.nodeWorldRect(rs, border.nodeId) : null;
+          if (border?.preview && box && el) {
+            // Near a border: the picture hangs where it would land.
+            const r = sideDropRect(box, border.side, border.at, border.preview.w, border.preview.h);
+            const at = worldToScreen(s.camera, sizeRef.current.w, sizeRef.current.h, r.x, r.y);
+            extDropSideRef.current = null;
+            el.style.left = `${at.x}px`;
+            el.style.top = `${at.y}px`;
+            el.style.width = `${r.w * s.camera.scale}px`;
+            el.style.height = `${r.h * s.camera.scale}px`;
+            return;
+          }
           let side: ImageSlot | null = null;
           if (hit && !isGallery && !store.doc.node(hit)?.style.freeform) {
             const r = rendererRef.current?.nodeWorldRect(rs, hit);
@@ -2601,6 +2789,7 @@ export function CanvasView(): JSX.Element {
             return;
           }
           const webRaw = e.dataTransfer.getData(WEB_ITEM_DRAG_TYPE);
+          const border = sideDropRef.current;
           if (webRaw) {
             e.preventDefault();
             clearExternalGhost();
@@ -2621,11 +2810,26 @@ export function CanvasView(): JSX.Element {
             const at = hit && g ? galleryDropAt(hit, world.x, world.y) : null;
             trace.applied("drop:web", { source: item.source, hit: hit ?? "canvas" });
             await store.placeWebItem(item,
-              !hit ? { kind: "canvas", x: world.x, y: world.y }
+              border && (item.imageUrl || item.thumbUrl) ? { kind: "border", nodeId: border.nodeId, side: border.side, at: border.at }
+              : !hit ? { kind: "canvas", x: world.x, y: world.y }
               : board ? { kind: "freeform", nodeId: board, x: world.x, y: world.y }
               : g?.chart && at ? { kind: "chart", nodeId: hit, index: at.index }
               : at ? { kind: "gallery", nodeId: hit, at: at.index, col: at.col }
               : { kind: "topic", nodeId: hit, side: extDropSideRef.current ?? "top" });
+            return;
+          }
+          if (border && acceptsExternalDrop(e.dataTransfer)) {
+            e.preventDefault(); clearExternalGhost(); store.setDrop(null); store.setHover(null);
+            let files = imageFiles(e.dataTransfer.files);
+            const url = files.length === 0 ? firstUriFromList(e.dataTransfer.getData("text/uri-list")) : null;
+            if (url) {
+              const file = await fetchImageAsFile(url);
+              if (!file) return store.toast("Could not load the image from its URL");
+              files = [file];
+            }
+            if (files.length === 0) return store.toast("Drop an image file or a browser image on a topic");
+            const res = await store.attachSideImageFiles(border.nodeId, files, border.side, border.at);
+            if (!res.ok) store.toast(res.reason ?? "Could not import image");
             return;
           }
           const point = localPoint(e as unknown as RPointerEvent);

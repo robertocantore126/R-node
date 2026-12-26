@@ -186,7 +186,7 @@ function StatusBar(): JSX.Element {
       )}
       <span className="spacer" />
       {state.relFrom && <span className="status-hint">Link mode: click a target</span>}
-      {state.mode === "ink" && <span className="status-hint">Pen mode: write on a freeform canvas · P or Escape to stop</span>}
+      {state.mode === "ink" && <span className="status-hint">{state.ink.tool === "marker" ? "Highlighter: drag over the text of a topic" : state.ink.tool === "eraser" ? "Eraser: drag over marks to remove them" : "Pen: draw on a topic or a freeform canvas"} · Escape to stop</span>}
       <span className="sep">·</span>
       <span>Enter/Tab create · drag to move · right-drag to pan · Ctrl+scroll to zoom</span>
     </footer>

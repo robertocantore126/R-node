@@ -2,7 +2,9 @@ import { phoneMapPages } from "./pdfPhone";
 import { endpointFreeformOwner, FREEFORM_HEADER, isBarePicture, isDiagramPage } from "../core/freeform";
 import { isOrbit } from "../core/orbit";
 import { diagramShapePath, isDiagramShape, pdfPathOps } from "../core/diagramShapes";
-import { inkPolyline, inkStrokes } from "../core/ink";
+import { INK_MARK_ALPHA, inkPolyline, inkStrokes } from "../core/ink";
+import { connectorBox, sideImageRects, sideOutsets, type ResolveImage } from "../layout/sideImages";
+import { drawnOutsets, inkOrigin } from "../layout/inkOrigin";
 import { borderDash, DEFAULT_GROUP_BORDER_WIDTH, GROUP_FILL_ALPHA, groupDash, groupLabel, type Group, type ResolvedBorder } from "../core/types";
 import { THEMES, paperColor, readableOn, type RenderTheme } from "../render/theme";
 import { groupBoxes, groupRadius, wavePoints, type Box } from "../layout/groups";
@@ -458,9 +460,11 @@ function placeAll(sheet: Sheet, measurer: TextMeasurer): Placed[] {
  * merely looks similar shows up as every line meeting its box at a slightly
  * wrong angle.
  */
-function connectorCurve(parent: Placed, child: Placed, sheet: Sheet): Bezier3 {
+function connectorCurve(parent: Placed, child: Placed, sheet: Sheet, resolve: ResolveImage): Bezier3 {
   const st = sheet.structure;
   const childLeft = child.x + child.w / 2 < parent.x + parent.w / 2;
+  // A picture hung over the connector's end: the line meets its outer edge.
+  const pc = connectorBox(parent, resolve), kc = connectorBox(child, resolve);
   let sx: number, sy: number, ex: number, ey: number;
   if (
     child.y > parent.y + parent.h - 1 &&
@@ -468,13 +472,13 @@ function connectorCurve(parent: Placed, child: Placed, sheet: Sheet): Bezier3 {
     !(st.structureType === "logic" && st.orientation !== "vertical")
   ) {
     sx = parent.x + parent.w / 2;
-    sy = parent.y + parent.h;
+    sy = parent.y + parent.h + pc.bottom;
     ex = child.x + child.w / 2;
-    ey = child.y;
+    ey = child.y - kc.top;
   } else {
-    sx = childLeft ? parent.x : parent.x + parent.w;
+    sx = childLeft ? parent.x - pc.left : parent.x + parent.w + pc.right;
     sy = parent.y + parent.h / 2;
-    ex = childLeft ? child.x + child.w : child.x;
+    ex = childLeft ? child.x + child.w + kc.right : child.x - kc.left;
     ey = child.y + child.h / 2;
   }
   const dx = Math.abs(ex - sx);
@@ -545,7 +549,13 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
 
   // --- world bounds ---------------------------------------------------------
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const p of placed) {
+  // Each topic's box with what is drawn past it: border pictures, pen strokes.
+  const areas = new Map<Placed, Box>(placed.map((p) => {
+    const o = drawnOutsets(p, p.node, resolveImage, sideOutsets(p, p.node, resolveImage));
+    return [p, o ? { x: p.x - o.left, y: p.y - o.top, w: p.w + o.left + o.right, h: p.h + o.top + o.bottom } : p];
+  }));
+  const areaOf = (p: Placed): Box => areas.get(p) ?? p;
+  for (const p of areas.values()) {
     minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
     maxX = Math.max(maxX, p.x + p.w); maxY = Math.max(maxY, p.y + p.h);
   }
@@ -575,11 +585,11 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
   let split = 0;
   if(phone) {
     const windows=phoneMapPages({x:minX,y:minY,w:worldW,h:worldH},placed,usableWpt/s,bandH);
-    for(const window of windows) pages.push({...window,band:window.row,number:pages.length+2,nodes:placed.filter(p=>p.x<window.left+window.width && p.x+p.w>window.left && p.y<window.top+window.height && p.y+p.h>window.top)});
+    for(const window of windows) pages.push({...window,band:window.row,number:pages.length+2,nodes:placed.filter(q=>{const p=areaOf(q);return p.x<window.left+window.width && p.x+p.w>window.left && p.y<window.top+window.height && p.y+p.h>window.top;})});
   }
   for (let band = 0; !phone && band < bandCount; band++) {
     const top = minY + band * bandH;
-    const nodes = placed.filter((p) => p.y < top + bandH && p.y + p.h > top);
+    const nodes = placed.filter((q) => { const p = areaOf(q); return p.y < top + bandH && p.y + p.h > top; });
     pages.push({ band, top, height: bandH, left:minX,width:worldW,col:0,row:band, number: pages.length + (withIndex ? 2 : 1), nodes });
   }
   for (const p of placed) {
@@ -617,6 +627,7 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
       const pos = positionedImageSlots(p, p.node, resolveImage);
       for (const it of pos.items) ids.add(it.id);
       for (const c of pos.cells) if (c.id) ids.add(c.id);
+      for (const r of sideImageRects(p, p.node, resolveImage)) ids.add(r.item.id);
     }
     for (const id of ids) {
       const src = await opts.imageBytes(id);
@@ -998,7 +1009,8 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
       images++;
     }
 
-    for (const it of pos.items) {
+    const border = sideImageRects(p, p.node, resolveImage).map((r) => ({ id: r.item.id, x: r.x, y: r.y, size: { w: r.w, h: r.h } }));
+    for (const it of [...pos.items, ...border]) {
       if(!intersectsPage({x:it.x,y:it.y,w:it.size.w,h:it.size.h})) continue;
       const name = xobjByAsset.get(it.id);
       if (!name) continue;
@@ -1162,7 +1174,7 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
       if (!p.node.parentId) continue;
       const parent = byId.get(p.node.parentId);
       if (!parent || parent.node.style.freeform || (p.node.style.orbit && isOrbit(sheet, p.node))) continue;
-      const curve = connectorCurve(parent, p, sheet);
+      const curve = connectorCurve(parent, p, sheet, resolveImage);
       if (!curveTouches(curve, pg.top, pg.height) || (phone && (Math.max(curve.p0.x,curve.p1.x,curve.p2.x,curve.p3.x)<pg.left || Math.min(curve.p0.x,curve.p1.x,curve.p2.x,curve.p3.x)>pg.left+pg.width))) continue;
       const color = opts.linkColorOf(p.node.id);
       if (vflags.taper) {
@@ -1246,13 +1258,14 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
     paintRels(true);
     // Handwriting over the items on its canvas, as on screen.
     for (const p of pg.nodes) {
-      if (!p.node.style.freeform) continue;
+      if (!p.node.style.ink) continue;
+      const at = inkOrigin(p, p.node, resolveImage);
       for (const stroke of inkStrokes(p.node.style)) {
         const line = inkPolyline(stroke);
-        let path = `${f(fr.X(p.x + line[0]))} ${f(fr.Y(p.y + line[1]))} m`;
-        for (let i = 2; i < line.length; i += 2) path += ` ${f(fr.X(p.x + line[i]))} ${f(fr.Y(p.y + line[i + 1]))} l`;
+        let path = `${f(fr.X(at.x + line[0]))} ${f(fr.Y(at.y + line[1]))} m`;
+        for (let i = 2; i < line.length; i += 2) path += ` ${f(fr.X(at.x + line[i]))} ${f(fr.Y(at.y + line[i + 1]))} l`;
         // 1 J and 1 j are round caps and joins, as on the canvas.
-        cmds.push("q", `${rgb(stroke.color ?? theme.text)} RG`, `${f(stroke.width * fr.s)} w`, "1 J 1 j", `${path} S`, "Q");
+        cmds.push("q", ...(stroke.mark ? [opacityCommand("", INK_MARK_ALPHA)] : []), `${rgb(stroke.color ?? theme.text)} RG`, `${f(stroke.width * fr.s)} w`, "1 J 1 j", `${path} S`, "Q");
         ops += 6;
       }
     }

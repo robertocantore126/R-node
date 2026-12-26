@@ -131,6 +131,7 @@ export function Inspector(): JSX.Element {
           <div className="field"><span>Canvas height</span><input type="number" min={160} max={6000} value={node.style.height ?? 480} onChange={(e) => store.setNodeStyle(node.id, { height: Math.max(160, Math.min(6000, Number(e.target.value) || 480)) })} /></div>
           <InkControls canvasId={node.id} />
         </>}
+        {!node.style.freeform && store.canInk(node.id) && <InkControls canvasId={node.id} />}
         {node.style.code ? (
           <p className="muted">
             Code topic — view only: colours and style come from the theme and cannot be edited.

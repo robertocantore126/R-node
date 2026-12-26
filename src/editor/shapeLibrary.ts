@@ -69,6 +69,7 @@ function normaliseStyle(style: Style | undefined): Style {
   delete s.imageBottom;
   delete s.imageLeft;
   delete s.imageRight;
+  delete s.sideImages;
   delete s.imageWidth;
   delete s.link;
   delete s.code;

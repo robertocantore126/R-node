@@ -111,6 +111,8 @@ export type SelectionTarget =
   | { kind: "none" }
   | { kind: "nodes"; ids: string[]; cell?: { nodeId: string; index: number } }
   | { kind: "image"; nodeId: string; slot: ImageSlot }
+  /** A picture on a topic's border (`sideImages` index); the topic is not selected with it. */
+  | { kind: "sideImage"; nodeId: string; index: number }
   | { kind: "relationship"; id: string }
   | { kind: "group"; id: string }
   | { kind: "summary"; id: string };
@@ -123,6 +125,7 @@ export interface SelectionFields {
   imageSel: string | null;
   imageSlot: ImageSlot | null;
   gallerySel: { nodeId: string; index: number } | null;
+  sideSel: { nodeId: string; index: number } | null;
 }
 
 export function selectionFields(target: SelectionTarget): SelectionFields {
@@ -134,12 +137,14 @@ export function selectionFields(target: SelectionTarget): SelectionFields {
     imageSel: target.kind === "image" ? target.nodeId : null,
     imageSlot: target.kind === "image" ? target.slot : null,
     gallerySel: target.kind === "nodes" ? target.cell ?? null : null,
+    sideSel: target.kind === "sideImage" ? { nodeId: target.nodeId, index: target.index } : null,
   };
 }
 
 /** The inverse of `selectionFields`: read the published fields as a target. */
 export function selectionTargetOf(s: SelectionFields): SelectionTarget {
   if (s.imageSel) return { kind: "image", nodeId: s.imageSel, slot: s.imageSlot ?? "top" };
+  if (s.sideSel) return { kind: "sideImage", ...s.sideSel };
   if (s.relSel) return { kind: "relationship", id: s.relSel };
   if (s.groupSel) return { kind: "group", id: s.groupSel };
   if (s.summarySel) return { kind: "summary", id: s.summarySel };
