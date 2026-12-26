@@ -268,30 +268,20 @@ describe("saving and storing", () => {
     const ask = vi.fn(async () => "granted");
     const handle: Any = { queryPermission: async () => "prompt", requestPermission: ask };
     s.fileHandles.set(`${s.doc.doc.documentId}`, handle);
-    expect(await s.mayWrite(handle)).toBe(true);
+    expect(await s.mayWrite(handle)).toBe("yes");
     expect(ask).toHaveBeenCalledWith({ mode: "readwrite" });
-    expect(await s.mayWrite({ ...handle, requestPermission: async () => "denied" })).toBe(false);
+    expect(await s.mayWrite({ ...handle, requestPermission: async () => "denied" })).toBe("refused");
   });
 
-  it("says so when the file was not written, and forgets only a stale file", async () => {
+  it("fails, without downloading a copy, when the file was not written, and forgets only a stale file", async () => {
     const { s } = diagram();
     const down = vi.spyOn(s, "download").mockImplementation(() => undefined);
     const forget = vi.spyOn(s, "clearFileHandle");
-    s.saveFallback = null;
-    await s.writePortableBytes(new Blob(["x"]), "a.rnode", {}, "rnode", denied("QuotaExceededError"));
-    expect(s.saveFallback).toBe("no");
-    expect(down).toHaveBeenCalledTimes(1);
+    await expect(s.writePortableBytes(new Blob(["x"]), "a.rnode", {}, "rnode", denied("QuotaExceededError"))).rejects.toThrow(/not updated/);
     expect(forget).not.toHaveBeenCalled();
-    await s.writePortableBytes(new Blob(["x"]), "a.rnode", {}, "rnode", denied("NotFoundError"));
+    await expect(s.writePortableBytes(new Blob(["x"]), "a.rnode", {}, "rnode", denied("NotFoundError"))).rejects.toThrow(/choose the file/);
     expect(forget).toHaveBeenCalledTimes(1);
-  });
-
-  it("the save message does not say Saved when only a copy was made", async () => {
-    const { s } = diagram();
-    vi.spyOn(s, "writePortableRnode").mockImplementation(async () => { s.saveFallback = "disk full"; return true; });
-    const toast = vi.spyOn(s, "toast");
-    await s.saveNow();
-    expect(toast.mock.calls.at(-1)![0]).toMatch(/NOT updated \(disk full\)/);
+    expect(down).not.toHaveBeenCalled();
   });
 
   it("full storage is a message, not a silent failure", async () => {
@@ -383,13 +373,13 @@ describe("writing a big file", () => {
     expect(forget).not.toHaveBeenCalled();
   });
 
-  it("a full disk still leaves a downloaded copy", async () => {
+  it("a full disk fails the save and leaves the user's file as it was", async () => {
     const { s } = diagram();
     const down = vi.spyOn(s, "download").mockImplementation(() => undefined);
     const log: string[] = [];
-    expect(await s.writePortableBytes(big(), "a.rnode", {}, "rnode", target(log, "QuotaExceededError"))).toBe(true);
+    await expect(s.writePortableBytes(big(), "a.rnode", {}, "rnode", target(log, "QuotaExceededError"))).rejects.toThrow(/not updated/);
     expect(log.at(-1)).toBe("abort");
-    expect(down).toHaveBeenCalledTimes(1);
-    expect(s.saveFallback).toBe("bad");
+    expect(log).not.toContain("close");
+    expect(down).not.toHaveBeenCalled();
   });
 });

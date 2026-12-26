@@ -664,7 +664,7 @@ export class EditorStore {
     this.msgTimer = setTimeout(() => {
       this.state.message = null;
       this.notify(false);
-    }, 2200);
+    }, Math.max(2200, msg.length * 60)); // long ones need time to be read
   }
 
   // -------------------------------------------------------------------------
@@ -1381,7 +1381,7 @@ export class EditorStore {
       // aborted the save before the file was written at all.
       let fileWritten = false;
       let fileError: unknown = null;
-      this.saveFallback = null;
+      this.savedAsDownload = false;
       try {
         fileWritten = await this.writePortableRnode();
       } catch (e) {
@@ -1405,8 +1405,10 @@ export class EditorStore {
       this.upsertEntry(this.activeEntry());
       trace.mark("state", "state:sync", { status: this.state.sync, via: this.adapter.label });
       this.toast(
-        this.saveFallback !== null
-          ? `Your file was NOT updated (${this.saveFallback}) — a copy went to your downloads`
+        this.savedAsDownload
+          ? "brave" in navigator
+            ? "Saved as a new download: Brave blocks overwriting files. To allow it, open brave://flags and enable File System Access"
+            : "Saved as a new download: this browser cannot overwrite your file. Chrome and Edge can"
           : localError
           ? "Saved to the file — the browser's storage is full, so this map will not reopen by itself"
           : !fileWritten
@@ -1767,7 +1769,16 @@ export class EditorStore {
       handle = await this.loadFileHandle(key);
       if (handle) this.fileHandles.set(key, handle);
     }
-    if (handle && (await this.mayWrite(handle))) return handle;
+    if (handle) {
+      const leave = await this.mayWrite(handle);
+      if (leave === "yes") return handle;
+      // Just asked and not granted. Going on to the picker would fail (the key
+      // press has expired by now) and end in a download: a second file beside
+      // the user's own.
+      if (leave === "refused") {
+        throw new Error(`${handle.name ? `"${handle.name}"` : "your file"} was not updated: the browser needs your permission to write to it. Press Ctrl+S again and allow it`);
+      }
+    }
     // 2) No handle but the API exists → let the user pick where to save.
     if (typeof window !== "undefined" && typeof window.showSaveFilePicker === "function") {
       try {
@@ -1777,7 +1788,13 @@ export class EditorStore {
         return picked;
       } catch (e) {
         if (e instanceof DOMException && e.name === "AbortError") return null;
-        // picker failed (permission/unsupported) → fall back to download
+        const name = (e as { name?: string } | null)?.name;
+        const active = typeof navigator !== "undefined" ? navigator.userActivation?.isActive : undefined;
+        if (name === "SecurityError" && (active === false || /gesture|activation/i.test(String(e)))) {
+          throw new Error("the browser did not open the file window. Press Ctrl+S again to choose the file");
+        }
+        // The picker does not work here at all (an embedded page) → download.
+        trace.error("save:picker", String(e));
       }
     }
     return "download";
@@ -1788,20 +1805,22 @@ export class EditorStore {
    * file. Asked here, while the Ctrl+S press still counts: by the time a
    * picture-heavy file is built it does not, and the write was refused.
    */
-  private async mayWrite(handle: FileSystemFileHandle): Promise<boolean> {
+  private async mayWrite(handle: FileSystemFileHandle): Promise<"yes" | "blocked" | "refused"> {
     const h = handle as FileSystemFileHandle & Partial<Record<"queryPermission" | "requestPermission", (d: { mode: "readwrite" }) => Promise<PermissionState>>>;
-    if (!h.queryPermission || !h.requestPermission) return true;
+    if (!h.queryPermission || !h.requestPermission) return "yes";
     try {
-      if ((await h.queryPermission({ mode: "readwrite" })) === "granted") return true;
-      return (await h.requestPermission({ mode: "readwrite" })) === "granted";
+      const now = await h.queryPermission({ mode: "readwrite" });
+      if (now === "granted") return "yes";
+      // Blocked for good: nothing will be asked, so the picker can still open.
+      if (now === "denied") return "blocked";
+      return (await h.requestPermission({ mode: "readwrite" })) === "granted" ? "yes" : "refused";
     } catch {
-      return true; // cannot ask: let the write itself decide, and report
+      return "refused"; // it could not even ask (no key press behind this save)
     }
   }
 
-  /** Why the last save could not write the user's file and left a copy in the
-   *  downloads instead; null when it wrote the file. */
-  private saveFallback: string | null = null;
+  /** The last save could only download a copy (see portableTarget). */
+  private savedAsDownload = false;
 
   private async writePortableBytes(
     content: Blob | SqliteFile,
@@ -1844,22 +1863,24 @@ export class EditorStore {
       } catch (e) {
         trace.error("save:file", String(e));
         await writable?.abort?.().catch(() => { /* already closed or failed */ });
-        // Cancelled, or a picture that cannot be read: a downloaded copy
-        // would be unwanted, or broken in the same way.
         if (hooks.signal?.aborted || unreadable) throw e;
         const kind = (e as { name?: string } | null)?.name;
-        this.saveFallback = e instanceof Error ? e.message || e.name : String(e);
-        // Handle stale (file moved/deleted, permission revoked) → forget it;
-        // the content still leaves as a download below, and the next save asks.
-        // Any other failure (a full disk) keeps it: the file is still the one.
-        if (kind === "NotFoundError" || kind === "NotAllowedError") {
+        // Handle stale (file moved/deleted, permission revoked) → forget it,
+        // and the next save asks where. Any other failure (a full disk) keeps
+        // it: the file is still the one. Never a downloaded copy instead: it
+        // looked like the save, while the user's own file stayed old.
+        const stale = kind === "NotFoundError" || kind === "NotAllowedError" || kind === "NoModificationAllowedError";
+        if (stale) {
           this.fileHandles.delete(key);
           await this.clearFileHandle(key);
         }
+        const why = e instanceof Error ? e.message || e.name : String(e);
+        throw new Error(`your file was not updated (${why})${stale ? ". Press Ctrl+S again to choose the file" : ""}`);
       }
     }
 
-    // Fallback: download the file with the CURRENT content.
+    // No file can be written from here: download the CURRENT content.
+    this.savedAsDownload = true;
     const blob = content instanceof Blob ? content : await content.toBlob();
     if (hooks.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
     this.download(blob, fileName);
