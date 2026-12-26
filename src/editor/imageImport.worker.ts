@@ -92,6 +92,37 @@ function probeDimensions(buf: ArrayBuffer): { w: number; h: number } | null {
   return null;
 }
 
+/**
+ * Whether the file can carry an EXIF orientation, for the formats measured by
+ * probeDimensions. Only then is a decode needed to see which way up it is
+ * drawn. Unsure means yes.
+ */
+function mayBeRotated(buf: ArrayBuffer): boolean {
+  const b = new Uint8Array(buf);
+  const v = new DataView(buf);
+  if (b[0] === 0x47) return false; // GIF
+  if (b[0] === 0x89) { // PNG: an eXIf chunk
+    for (let i = 8; i + 12 <= b.length; i += 12 + v.getUint32(i, false)) {
+      const tag = v.getUint32(i + 4, false);
+      if (tag === 0x65584966) return true; // eXIf
+      if (tag === 0x49454e44) return false; // IEND
+    }
+    return true;
+  }
+  if (b[0] === 0x52) { // WebP: only the extended form has metadata
+    return b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 && b[15] === 0x58 ? (b[20] & 0x08) !== 0 : false;
+  }
+  // JPEG: an APP1 segment before the picture data
+  for (let i = 2; i + 4 <= b.length && b[i] === 0xff; ) {
+    const marker = b[i + 1];
+    if (marker === 0xff) { i++; continue; }
+    if (marker === 0xe1) return true;
+    if (marker === 0xda) return false;
+    i += 2 + v.getUint16(i + 2, false);
+  }
+  return true;
+}
+
 scope.onmessage = (e: MessageEvent) => {
   void (async () => {
     const { blob, mime, name } = e.data as {
@@ -107,7 +138,7 @@ scope.onmessage = (e: MessageEvent) => {
       const id = hex(digest);
 
       let dims = probeDimensions(originalBytes);
-      if (dims && dims.w !== dims.h) {
+      if (dims && dims.w !== dims.h && mayBeRotated(originalBytes)) {
         // The header gives the STORED size, but createImageBitmap applies the
         // EXIF orientation (its default): a portrait phone photo stored
         // landscape would get swapped sides — a squashed picture and a box of
@@ -137,6 +168,9 @@ scope.onmessage = (e: MessageEvent) => {
         { blob: Blob; w: number; h: number }
       >;
 
+      // The small level is made from the large one: the original is decoded once.
+      let larger: ImageBitmap | null = null;
+      try {
       for (const [key, targetLong] of [
         ["large", 1024],
         ["small", 256],
@@ -151,7 +185,7 @@ scope.onmessage = (e: MessageEvent) => {
         const h = Math.max(1, Math.round(srcH * scale));
         // Decode straight to the target size so large originals never allocate
         // a full surface. Both sides are given: the oriented size is known.
-        const resized = await createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: "high" });
+        const resized: ImageBitmap = await createImageBitmap(larger ?? blob, { resizeWidth: w, resizeHeight: h, resizeQuality: "high" });
         try {
           const canvas = new OffscreenCanvas(w, h);
           const ctx = canvas.getContext("2d");
@@ -163,8 +197,12 @@ scope.onmessage = (e: MessageEvent) => {
             h,
           };
         } finally {
-          resized.close();
+          larger?.close();
+          larger = resized;
         }
+      }
+      } finally {
+        larger?.close();
       }
 
       scope.postMessage({

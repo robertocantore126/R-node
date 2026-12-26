@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type CS
 import { useStore } from "../editor/context";
 import { viewSize } from "../editor/view";
 import { setExportPngHandler, setExportSvgHandler, setExportPdfHandler, setExportHtmlHandler, setExportNodeImageHandler } from "../editor/exportBridge";
-import { Renderer, ROTATE_STEM, type RenderState } from "../render/renderer";
+import { Renderer, ROTATE_STEM, toItemAxes, toItemVector, type RenderState } from "../render/renderer";
 import { getVisualFlags, subscribeVisualFlags } from "../render/visualFlags";
 import { THEMES, vignetteFor } from "../render/theme";
 import { sheetToSvg } from "../export/svg";
@@ -519,7 +519,7 @@ export function CanvasView(): JSX.Element {
       store.fitView(sizeRef.current.w, sizeRef.current.h);
     }, 150);
 
-    setExportPngHandler(() => {
+    setExportPngHandler(async () => {
       const s = store.getSnapshot();
       const rs: RenderState = {
         sheet: store.sheet,
@@ -530,20 +530,25 @@ export function CanvasView(): JSX.Element {
         hoverId: null,
         drop: null,
         themeName: s.theme,
+        background: s.background,
         viewW: sizeRef.current.w,
         viewH: sizeRef.current.h,
       };
-      const out = renderer.exportPng(rs, false);
-      out.toBlob((blob) => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = `${store.doc.doc.title.replace(/[^\w-]+/g, "_")}.png`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-      }, "image/png");
-      store.toast("Exported as PNG");
+      const title = store.doc.doc.title;
+      const printer = new Renderer(document.createElement("canvas"));
+      store.beginExport("Building PNG…");
+      try {
+        const out = await printer.exportPng({ ...rs, sheet: structuredClone(rs.sheet), rev: undefined }, false);
+        const blob = await new Promise<Blob | null>((resolve) => out.toBlob(resolve, "image/png"));
+        if (!blob) return void store.toast("Could not export the PNG");
+        store.downloadBlob(blob, `${title.replace(/[^\w-]+/g, "_")}.png`);
+        store.toast("Exported as PNG");
+      } catch (e) {
+        store.toast(`Could not export the PNG — ${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        printer.dispose();
+        store.endExport();
+      }
     });
 
     // One topic as an image. No DOM rasteriser: the topic is already pixels on
@@ -824,9 +829,9 @@ export function CanvasView(): JSX.Element {
       store.cancelPendingPaste();
       const data = e.clipboardData;
       const payload = data.getData("text/rnode") || topicClipboardFromHtml(data.getData("text/html"));
-      const file = firstImageFile(data.files);
+      const files = imageFiles(data.files);
       if (payload) void store.paste(undefined, payload);
-      else if (file) void store.pasteImageFile(file);
+      else if (files.length) void store.pasteImageFiles(files);
       else void store.paste(undefined, data.getData("text/plain") || undefined);
     };
     window.addEventListener("paste", onPaste);
@@ -1188,9 +1193,10 @@ export function CanvasView(): JSX.Element {
       // follows whichever axis moved more). Scaling by the distance from the
       // centre raced ahead of the pointer when the shape grew from its
       // top-left, and blew up on sideways wobble along a thin banner's edge.
+      const grab = toItemAxes(renderer.nodeWorldRect(rs, imgResizeHit)!, n.style.rotation, world.x, world.y);
       const third = (lo: number, len: number, v: number): -1 | 0 | 1 => (v < lo + len / 3 ? -1 : v > lo + (2 * len) / 3 ? 1 : 0);
-      let edgeX = rect ? third(rect.x, rect.w, world.x) : 1;
-      let edgeY = rect ? third(rect.y, rect.h, world.y) : 1;
+      let edgeX = rect ? third(rect.x, rect.w, grab.x) : 1;
+      let edgeY = rect ? third(rect.y, rect.h, grab.y) : 1;
       if (edgeX === 0 && edgeY === 0) edgeX = 1;
       const aspect = rect && rect.h > 0 ? rect.w / rect.h : 1;
       gesture.to({ kind: "resize-image", nodeId: imgResizeHit, startWorldX: world.x, startWorldY: world.y, edgeX, edgeY, aspect, startWidth }, "pointerdown");
@@ -1239,6 +1245,7 @@ export function CanvasView(): JSX.Element {
           nodeId: resizeHit.id,
           side: resizeHit.side,
           startWorldX: world.x,
+          startWorldY: world.y,
           startWidth: n.style.width ?? Math.max(minTopicWidth(n.style), rect.w - shapeWidthAllowance(n)),
           startX: rect.x,
         },
@@ -1510,8 +1517,9 @@ export function CanvasView(): JSX.Element {
       const world = screenToWorld(s.camera, sizeRef.current.w, sizeRef.current.h, x, y);
       // Outward from the grabbed edge grows, inward shrinks, in x AND y (it
       // used to read dx only: left edges ran backwards).
-      const byX = gs.edgeX * (world.x - gs.startWorldX);
-      const byY = gs.edgeY * (world.y - gs.startWorldY) * gs.aspect;
+      const by = toItemVector(store.doc.node(gs.nodeId)?.style.rotation, world.x - gs.startWorldX, world.y - gs.startWorldY);
+      const byX = gs.edgeX * by.x;
+      const byY = gs.edgeY * by.y * gs.aspect;
       const grow = gs.edgeX && gs.edgeY ? (Math.abs(byX) >= Math.abs(byY) ? byX : byY) : gs.edgeX ? byX : byY;
       store.setImageResizeDraft(gs.nodeId, gs.startWidth + grow);
       drag.moved = true;
@@ -1555,7 +1563,7 @@ export function CanvasView(): JSX.Element {
     if (gs.kind === "resize-topic") {
       const s = store.getSnapshot();
       const world = screenToWorld(s.camera, sizeRef.current.w, sizeRef.current.h, x, y);
-      const dx = world.x - gs.startWorldX;
+      const dx = toItemVector(store.doc.node(gs.nodeId)?.style.rotation, world.x - gs.startWorldX, world.y - gs.startWorldY).x;
       if (gs.side === "left") {
         // Right edge stays anchored; the left edge (position.x) follows the cursor.
         store.setResizeDraft(gs.nodeId, gs.startWidth - dx, {
@@ -2633,7 +2641,7 @@ export function CanvasView(): JSX.Element {
               if (file) files = [file];
             }
             if (files.length) {
-              for (let i = 0; i < files.length; i++) await store.addFreeformImageFile(canvasId, files[i], dropWorld.x + i * 24, dropWorld.y + i * 24);
+              await store.addFreeformImageFiles(canvasId, files, dropWorld.x, dropWorld.y);
             } else {
               const text = e.dataTransfer.getData("text/plain");
               if (text) store.createFreeformItem(canvasId, dropWorld.x, dropWorld.y, text);

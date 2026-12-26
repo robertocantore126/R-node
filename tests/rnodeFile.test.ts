@@ -57,7 +57,8 @@ describe(".rnode file in the browser", () => {
     editor.attachQuiz(board.id,{questions:[{q:"Label?",answers:["a","b","c","d"],correct:0,sourceNodeIds:[a]}]});
     editor.submitQuizScore(board.id,board.style.quizzes![0].id,[1]);
     editor.setQuizMistakesVisible(board.id,true);
-    const {bytes} = await buildRnodeFile(editor.doc.doc,editor.sheet,assets,{sql:SQL});
+    const { file } = await buildRnodeFile(editor.doc.doc,editor.sheet,assets,{sql:SQL});
+    const bytes = new Uint8Array(await (await file.toBlob()).arrayBuffer());
     const restoredAssets = freshStore();
     const restored = await readRnodeFile(bytes,restoredAssets,{sql:SQL});
     expect(restored.ok).toBe(true);
@@ -85,7 +86,8 @@ describe(".rnode file in the browser", () => {
 
     const store = freshStore();
     const { doc } = await docWithImage(store);
-    const { bytes } = await buildRnodeFile(doc, doc.sheets[0], store, { sql: SQL });
+    const { file } = await buildRnodeFile(doc, doc.sheets[0], store, { sql: SQL });
+    const bytes = new Uint8Array(await (await file.toBlob()).arrayBuffer());
 
     const reference = new SQL.Database();
     reference.exec(rustSchema!);
@@ -105,7 +107,8 @@ describe(".rnode file in the browser", () => {
   it("round-trips the document and every image level", async () => {
     const source = freshStore();
     const { doc, id, meta } = await docWithImage(source);
-    const { bytes, skipped } = await buildRnodeFile(doc, doc.sheets[0], source, { sql: SQL });
+    const { file, skipped } = await buildRnodeFile(doc, doc.sheets[0], source, { sql: SQL });
+    const bytes = new Uint8Array(await (await file.toBlob()).arrayBuffer());
     expect(skipped).toBe(0);
     expect(isSqliteFile(bytes)).toBe(true);
 
@@ -124,7 +127,8 @@ describe(".rnode file in the browser", () => {
   it("stores the rows the desktop reads: document JSON and one row per level", async () => {
     const store = freshStore();
     const { doc, id } = await docWithImage(store);
-    const { bytes } = await buildRnodeFile(doc, doc.sheets[0], store, { sql: SQL });
+    const { file } = await buildRnodeFile(doc, doc.sheets[0], store, { sql: SQL });
+    const bytes = new Uint8Array(await (await file.toBlob()).arrayBuffer());
     const db = new SQL.Database(bytes);
     expect(JSON.parse(db.exec("SELECT json FROM document WHERE id = 1")[0].values[0][0] as string)).toEqual(doc);
     expect(db.exec("SELECT id, level FROM assets ORDER BY level")[0].values).toEqual([
@@ -140,7 +144,8 @@ describe(".rnode file in the browser", () => {
     const store = freshStore();
     const { doc } = await docWithImage(store);
     (doc.sheets[0].nodes[doc.sheets[0].rootNodeId].style as Record<string, unknown>)[slotKey("bottom")] = "f".repeat(64);
-    const { bytes, skipped } = await buildRnodeFile(doc, doc.sheets[0], store, { sql: SQL });
+    const { file, skipped } = await buildRnodeFile(doc, doc.sheets[0], store, { sql: SQL });
+    const bytes = new Uint8Array(await (await file.toBlob()).arrayBuffer());
     expect(skipped).toBe(1);
     const result = await readRnodeFile(bytes, freshStore(), { sql: SQL });
     expect(result.ok && result.skipped).toBe(1);

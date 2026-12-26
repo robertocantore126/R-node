@@ -46,8 +46,8 @@ export function nodeImageIds(n: MindNode): string[] {
 }
 
 export type Op =
-  | { opId: string; actorId: string; ts: string; type: "createNode"; id: string; nodeType: MindNode["type"]; parentId: string | null; index: number; title: string; titleRuns?: TextRun[]; style?: Style; task?: TaskInfo | null; position?: { x: number; y: number; manual: boolean } }
-  | { opId: string; actorId: string; ts: string; type: "restoreNode"; id: string; parentId: string | null; index: number; subtree: MindNode[]; removedRelationships: Relationship[] }
+  | { opId: string; actorId: string; ts: string; type: "createNode"; id: string; nodeType: MindNode["type"]; parentId: string | null; index: number; title: string; titleRuns?: TextRun[]; style?: Style; task?: TaskInfo | null; position?: { x: number; y: number; manual: boolean }; notes?: string; labels?: string[]; markers?: string[]; collapsed?: boolean }
+  | { opId: string; actorId: string; ts: string; type: "restoreNode"; id: string; parentId: string | null; index: number; subtree: MindNode[]; removedRelationships: Relationship[]; /** Where each removed arrow stood in the sheet's list (see applyWithInverse). */ relationshipIndexes?: number[] }
   | { opId: string; actorId: string; ts: string; type: "deleteNode"; id: string; parentId: string | null; index: number; subtree: MindNode[]; removedRelationships: Relationship[] }
   | { opId: string; actorId: string; ts: string; type: "setTitle"; id: string; title: string; prev: string; titleRuns?: TextRun[]; prevRuns?: TextRun[] }
   | { opId: string; actorId: string; ts: string; type: "setStyle"; id: string; style: Style; prev: Style }
@@ -60,7 +60,7 @@ export type Op =
   | { opId: string; actorId: string; ts: string; type: "setNotes"; id: string; notes: string; prev: string }
   | { opId: string; actorId: string; ts: string; type: "setSheetTitle"; title: string; prev: string }
   | { opId: string; actorId: string; ts: string; type: "setStructure"; config: StructureConfig; prev: StructureConfig }
-  | { opId: string; actorId: string; ts: string; type: "createRelationship"; relationship: Relationship }
+  | { opId: string; actorId: string; ts: string; type: "createRelationship"; relationship: Relationship; /** Place in the sheet's list (default: the end). */ index?: number }
   | { opId: string; actorId: string; ts: string; type: "deleteRelationship"; id: string; relationship: Relationship }
   | { opId: string; actorId: string; ts: string; type: "setRelationship"; id: string; relationship: Relationship; prev: Relationship }
   | { opId: string; actorId: string; ts: string; type: "createGroup"; group: Group }
@@ -118,10 +118,10 @@ export function applyOp(sheet: Sheet, op: Op): void {
         titleRuns: op.titleRuns ? op.titleRuns.map((r) => ({ ...r })) : undefined,
         position: op.position ?? { x: 0, y: 0, manual: false },
         style: op.style ?? {},
-        collapsed: false,
-        labels: [],
-        markers: [],
-        notes: "",
+        collapsed: op.collapsed ?? false,
+        labels: [...(op.labels ?? [])],
+        markers: [...(op.markers ?? [])],
+        notes: op.notes ?? "",
         task: op.task ?? null,
         metadata: { createdAt: nowIso(), updatedAt: nowIso() },
       };
@@ -137,9 +137,16 @@ export function applyOp(sheet: Sheet, op: Op): void {
       }
       // Idempotent by id: a relationship must never come back twice, whatever
       // batch produced the op (deleteNodes now gives each one to a single op).
-      for (const rel of op.removedRelationships) {
-        if (!sheet.relationships.some((r) => r.id === rel.id)) sheet.relationships.push(rel);
-      }
+      // Each goes back to its old place in the list, first ones first: the
+      // order of the Tab arrows IS the order of the shapes in their column.
+      op.removedRelationships
+        .map((rel, i) => ({ rel, at: op.relationshipIndexes?.[i] ?? -1 }))
+        .sort((a, b) => (a.at < 0 ? Infinity : a.at) - (b.at < 0 ? Infinity : b.at) || 0)
+        .forEach(({ rel, at }) => {
+          if (sheet.relationships.some((r) => r.id === rel.id)) return;
+          if (at < 0) sheet.relationships.push(rel);
+          else sheet.relationships.splice(clampIndex(at, sheet.relationships.length), 0, rel);
+        });
       break;
     }
     case "deleteNode": {
@@ -225,7 +232,8 @@ export function applyOp(sheet: Sheet, op: Op): void {
       sheet.structure = { ...op.config };
       break;
     case "createRelationship":
-      sheet.relationships.push({ ...op.relationship });
+      if (op.index === undefined) sheet.relationships.push({ ...op.relationship });
+      else sheet.relationships.splice(clampIndex(op.index, sheet.relationships.length), 0, { ...op.relationship });
       break;
     case "deleteRelationship":
       sheet.relationships = sheet.relationships.filter((r) => r.id !== op.id);
@@ -341,9 +349,24 @@ export function inverseOf(op: Op, meta?: OpMeta): Op[] {
 /**
  * Apply an op and return its inverse ops (for the history stack).
  * createNode's inverse needs the actual node after creation, so it is
- * captured here with sheet access; every other op is self-contained.
+ * captured here with sheet access. So are the places of the arrows an op
+ * removes: put back at the end of the list, a Tab child came back at the
+ * bottom of its column. Every other op is self-contained.
  */
 export function applyWithInverse(sheet: Sheet, op: Op): Op[] {
+  if (op.type === "deleteRelationship") {
+    const index = sheet.relationships.findIndex((r) => r.id === op.id);
+    applyOp(sheet, op);
+    return [makeOp<Op & { type: "createRelationship" }>("createRelationship", { relationship: op.relationship, ...(index >= 0 ? { index } : {}) }, { actorId: op.actorId })];
+  }
+  if (op.type === "deleteNode" && op.removedRelationships.length > 0) {
+    const places = new Map(sheet.relationships.map((r, i) => [r.id, i]));
+    applyOp(sheet, op);
+    return [makeOp<Op & { type: "restoreNode" }>("restoreNode", {
+      id: op.id, parentId: op.parentId, index: op.index, subtree: op.subtree, removedRelationships: op.removedRelationships,
+      relationshipIndexes: op.removedRelationships.map((r) => places.get(r.id) ?? -1),
+    }, { actorId: op.actorId })];
+  }
   applyOp(sheet, op);
   if (op.type === "createNode") {
     const node = sheet.nodes[op.id];

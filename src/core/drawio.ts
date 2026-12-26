@@ -50,6 +50,10 @@ export interface DrawioVertex {
   underline?: boolean;
   opacity?: number;
   align?: "left" | "center";
+  /** An embedded picture (a data: URI), drawn as the shape or inside it. */
+  picture?: string;
+  /** The picture is only a link or a draw.io library path: it is not fetched. */
+  linkedPicture?: boolean;
 }
 
 export interface DrawioEdge {
@@ -143,6 +147,33 @@ export function parseStyle(style: string): Record<string, string> {
     else out[p.slice(0, eq)] = p.slice(eq + 1);
   }
   return out;
+}
+
+/**
+ * The picture of a style. Read from the text, not from parseStyle: a data URI
+ * can hold the ";" that separates style entries.
+ */
+export function stylePicture(style: string): string | undefined {
+  const m = /(?:^|;)image=(data:[^,;]*(?:;[^,;=]+(?:=[^,;]*)?)*,[^;]*|[^;]+)/i.exec(style);
+  return m?.[1].trim() || undefined;
+}
+
+/** An embedded picture as a file, or null when the URI cannot be read. draw.io
+ *  leaves ";base64" out (it would end the style entry), so it is recognised. */
+export function pictureBlob(uri: string): Blob | null {
+  const m = /^data:([^,;]*)((?:;[^,;]*)*),([\s\S]*)$/i.exec(uri);
+  if (!m) return null;
+  const type = m[1].toLowerCase();
+  try {
+    let body = m[3];
+    if (/%[0-9a-f]{2}/i.test(body)) body = decodeURIComponent(body);
+    if (/;base64/i.test(m[2]) || /^[A-Za-z0-9+/\s]+=*\s*$/.test(body)) {
+      return new Blob([Uint8Array.from(atob(body.replace(/\s+/g, "")), (c) => c.charCodeAt(0))], { type });
+    }
+    return new Blob([body], { type });
+  } catch {
+    return null;
+  }
 }
 
 /** The bare first token of a style ("ellipse", "text", "swimlane"), if any. */
@@ -333,7 +364,7 @@ export async function parseDrawio(text: string): Promise<DrawioDiagram | null> {
   const model = await graphModel(found.xml);
   if (!model) return null;
 
-  interface Cell { id: string; parent: string; el: Element; style: Record<string, string>; name: string; vertex: boolean; edge: boolean }
+  interface Cell { id: string; parent: string; el: Element; picture?: string; style: Record<string, string>; name: string; vertex: boolean; edge: boolean }
   const cells = new Map<string, Cell>();
   const order: Cell[] = [];
   // UserObject / object wrappers carry the label as an attribute and the
@@ -347,6 +378,7 @@ export async function parseDrawio(text: string): Promise<DrawioDiagram | null> {
       parent: el.getAttribute("parent") ?? "",
       el: wrapper ?? el,
       style: parseStyle(styleText),
+      picture: stylePicture(styleText),
       name: styleName(styleText),
       vertex: el.getAttribute("vertex") === "1",
       edge: el.getAttribute("edge") === "1",
@@ -410,7 +442,9 @@ export async function parseDrawio(text: string): Promise<DrawioDiagram | null> {
     // An invisible group only positions its children.
     if (c.name === "group" || (kind === "" && s.group === "1")) continue;
     const pos = absolute(c.id);
-    const text = c.name === "text" || s.text === "1" || (s.strokeColor === "none" && (s.fillColor === "none" || s.fillColor === undefined) && c.name !== "swimlane");
+    // shape=image is the picture itself, with no box round it.
+    const bare = !!c.picture && (kind === "image" || c.name === "image");
+    const text = bare || c.name === "text" || s.text === "1" || (s.strokeColor === "none" && (s.fillColor === "none" || s.fillColor === undefined) && c.name !== "swimlane");
     const fontStyle = num(s.fontStyle) ?? 0;
     const swimlane = kind === "swimlane" || c.name === "swimlane";
     const container = swimlane || s.container === "1" || parentsOfVertices.has(c.id);
@@ -444,6 +478,10 @@ export async function parseDrawio(text: string): Promise<DrawioDiagram | null> {
       rotation: num(s.rotation) ? ((num(s.rotation)! % 360) + 360) % 360 : undefined,
     });
     const last = vertices[vertices.length - 1];
+    if (c.picture && !container) {
+      if (/^data:/i.test(c.picture)) last.picture = c.picture;
+      else last.linkedPicture = true;
+    }
     if (last.shape === "actor") {
       // draw.io writes an actor's name UNDER the figure: the box grows to hold
       // it, and the figure keeps its size in the top part.

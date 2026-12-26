@@ -146,7 +146,7 @@ describe("image decode size", () => {
 
   it("never decodes wider than the source, nor past 8 MP", () => {
     expect(decoder({ w: 1300, h: 900 })(3000)).toEqual({ bucket: 1300, level: "original" });
-    expect(decoder({ w: 900, h: 600 })(3000)).toEqual({ bucket: 1024, level: "large" });
+    expect(decoder({ w: 900, h: 600 })(3000)).toEqual({ bucket: 900, level: "large" });
     const square = decoder({ w: 8000, h: 8000 })(8000);
     expect(square.level).toBe("original");
     expect(square.bucket * square.bucket).toBeLessThanOrEqual(8 * 1024 * 1024);
@@ -161,7 +161,7 @@ describe("image decode size", () => {
     // A hair taller than square is not worth decoding the original for.
     expect(decoder({ w: 4000, h: 4100 })(900)).toEqual({ bucket: 1024, level: "large" });
     // Nothing wider exists: a small source is its own level.
-    expect(decoder({ w: 100, h: 200 })(200)).toEqual({ bucket: 256, level: "small" });
+    expect(decoder({ w: 100, h: 200 })(200)).toEqual({ bucket: 100, level: "small" });
   });
 
   it("stays on the large level when the image size is unknown", () => {

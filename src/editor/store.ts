@@ -1,6 +1,6 @@
 import { canOrbit, clampOrbit } from "../core/orbit";
 import { freeformOwner, endpointFreeformOwner, isDiagramPage, freeformOffset, freeformContentBounds, FREEFORM_HEADER, FREEFORM_PADDING, FREEFORM_SHAPE_SIZES, isBarePicture, isFreeTransform, isTopicFreeTransform, freeTransformStyle, type FreeformShape } from "../core/freeform";
-import { looksLikeDrawio, parseDrawio, type DrawioDiagram } from "../core/drawio";
+import { looksLikeDrawio, parseDrawio, pictureBlob, type DrawioDiagram } from "../core/drawio";
 import { diagramPrompt } from "../core/diagramPrompt";
 import { chartNoteIds, chartNoteRoot, chartSlotNote, freeformNote } from "../core/chartNotes";
 import { chartPlaceholderFile } from "./chartPlaceholder";
@@ -49,6 +49,7 @@ import { DocumentLoadError, documentLoadErrorLabel, LocalStorageAdapter, readFor
 import { collectOrphans, ensureStoragePersistent, getAssetStore, getStorageEstimate, referencedAssetIds, TauriAssetStore, type AssetStore, type AssetBlob, type AssetLevel, type AssetMeta } from "../persist/assets";
 import { buildRnodeZip, estimateRnodeZip, importRnodeZip, type RnodeZipMode } from "./exportBridge";
 import { buildRnodeFile, isSqliteFile, readRnodeFile } from "../persist/rnodeFile";
+import type { SqliteFile } from "../persist/sqliteWriter";
 import { MemoryLibrary, type DocumentLibrary, type LibraryEntry } from "../persist/library";
 import { importImageFile, mimeFromName, validateImageSource, computeLevelDims, LEVEL_LONG_SIDE as IMAGE_LEVEL_LONG_SIDE, type ImportedImage } from "./imageImport";
 import { viewSize } from "./view";
@@ -63,6 +64,13 @@ declare global {
       types?: { description?: string; accept: Record<string, string[]> }[];
     }) => Promise<FileSystemFileHandle[]>;
   }
+}
+
+/** What to tell the user when a picture could not be written to storage. */
+function storeFailure(e: unknown): string {
+  const name = (e as { name?: string } | null)?.name;
+  if (name === "QuotaExceededError") return "the browser's storage is full";
+  return `the picture could not be stored (${e instanceof Error ? e.message || e.name : String(e)})`;
 }
 
 /** Human-readable size for the pre-export estimate toast. */
@@ -1373,6 +1381,7 @@ export class EditorStore {
       // aborted the save before the file was written at all.
       let fileWritten = false;
       let fileError: unknown = null;
+      this.saveFallback = null;
       try {
         fileWritten = await this.writePortableRnode();
       } catch (e) {
@@ -1396,7 +1405,9 @@ export class EditorStore {
       this.upsertEntry(this.activeEntry());
       trace.mark("state", "state:sync", { status: this.state.sync, via: this.adapter.label });
       this.toast(
-        localError
+        this.saveFallback !== null
+          ? `Your file was NOT updated (${this.saveFallback}) — a copy went to your downloads`
+          : localError
           ? "Saved to the file — the browser's storage is full, so this map will not reopen by itself"
           : !fileWritten
             ? "Saved locally (no file chosen)"
@@ -1756,7 +1767,7 @@ export class EditorStore {
       handle = await this.loadFileHandle(key);
       if (handle) this.fileHandles.set(key, handle);
     }
-    if (handle) return handle;
+    if (handle && (await this.mayWrite(handle))) return handle;
     // 2) No handle but the API exists → let the user pick where to save.
     if (typeof window !== "undefined" && typeof window.showSaveFilePicker === "function") {
       try {
@@ -1772,32 +1783,85 @@ export class EditorStore {
     return "download";
   }
 
+  /**
+   * After a reload the browser wants the user's leave again to write to the
+   * file. Asked here, while the Ctrl+S press still counts: by the time a
+   * picture-heavy file is built it does not, and the write was refused.
+   */
+  private async mayWrite(handle: FileSystemFileHandle): Promise<boolean> {
+    const h = handle as FileSystemFileHandle & Partial<Record<"queryPermission" | "requestPermission", (d: { mode: "readwrite" }) => Promise<PermissionState>>>;
+    if (!h.queryPermission || !h.requestPermission) return true;
+    try {
+      if ((await h.queryPermission({ mode: "readwrite" })) === "granted") return true;
+      return (await h.requestPermission({ mode: "readwrite" })) === "granted";
+    } catch {
+      return true; // cannot ask: let the write itself decide, and report
+    }
+  }
+
+  /** Why the last save could not write the user's file and left a copy in the
+   *  downloads instead; null when it wrote the file. */
+  private saveFallback: string | null = null;
+
   private async writePortableBytes(
-    blob: Blob,
+    content: Blob | SqliteFile,
     fileName: string,
     pickerType: { description: string; accept: Record<string, string[]> },
     format: PortableFormat,
-    target?: FileSystemFileHandle | "download" | null
+    target?: FileSystemFileHandle | "download" | null,
+    hooks: { signal?: AbortSignal; onProgress?: (fraction: number) => void } = {}
   ): Promise<boolean> {
     const key = portableFileKey(this.model.doc.documentId, format);
     const where = target === undefined ? await this.portableTarget(fileName, pickerType, format) : target;
     if (where === null) return false;
     if (where !== "download") {
+      let writable: FileSystemWritableFileStream | null = null;
+      let unreadable = false;
       try {
-        const writable = await where.createWritable();
-        await writable.write(blob);
+        writable = await where.createWritable();
+        // The user's file is replaced only by close(): until then a cancel or
+        // a failure leaves it as it was.
+        if (content instanceof Blob) await writable.write(content);
+        else {
+          const chunks = content.chunks();
+          let writing: Promise<void> = Promise.resolve();
+          let failed: unknown = null;
+          for (let at = 0; ; ) {
+            // The next chunk is read while this one is being written.
+            const next = await chunks.next().catch((e: unknown) => { unreadable = true; throw e; });
+            await writing;
+            if (failed) throw failed;
+            if (hooks.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
+            hooks.onProgress?.(at / content.size);
+            if (next.done) break;
+            at += next.value.byteLength;
+            writing = writable.write(next.value).catch((e: unknown) => { failed = e; });
+          }
+        }
         await writable.close();
-        trace.mark("files", "files:write", { format, bytes: blob.size, via: "handle" });
+        trace.mark("files", "files:write", { format, bytes: content.size, via: "handle" });
         return true;
-      } catch {
+      } catch (e) {
+        trace.error("save:file", String(e));
+        await writable?.abort?.().catch(() => { /* already closed or failed */ });
+        // Cancelled, or a picture that cannot be read: a downloaded copy
+        // would be unwanted, or broken in the same way.
+        if (hooks.signal?.aborted || unreadable) throw e;
+        const kind = (e as { name?: string } | null)?.name;
+        this.saveFallback = e instanceof Error ? e.message || e.name : String(e);
         // Handle stale (file moved/deleted, permission revoked) → forget it;
         // the content still leaves as a download below, and the next save asks.
-        this.fileHandles.delete(key);
-        await this.clearFileHandle(key);
+        // Any other failure (a full disk) keeps it: the file is still the one.
+        if (kind === "NotFoundError" || kind === "NotAllowedError") {
+          this.fileHandles.delete(key);
+          await this.clearFileHandle(key);
+        }
       }
     }
 
     // Fallback: download the file with the CURRENT content.
+    const blob = content instanceof Blob ? content : await content.toBlob();
+    if (hooks.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
     this.download(blob, fileName);
     trace.mark("err", "err:fallback", { what: "portable-save", format, bytes: blob.size });
     trace.mark("files", "files:write", { format, bytes: blob.size, via: "download" });
@@ -1828,31 +1892,23 @@ export class EditorStore {
     const signal = this.beginLongOp("Saving document…", true);
     let lastProgressAt = 0;
     try {
-      const { bytes, skipped } = await buildRnodeFile(this.model.doc, this.sheet, getAssetStore(), {
+      const { file, skipped } = await buildRnodeFile(this.model.doc, this.sheet, getAssetStore(), {
         signal,
         onProgress: (f) => {
           const now = typeof performance !== "undefined" ? performance.now() : 0;
           if (f >= 1 || now - lastProgressAt >= 100) {
             lastProgressAt = now;
-            this.setOpProgress("Writing images…", 0.05 + f * 0.85);
+            this.setOpProgress("Collecting images…", f * 0.1);
           }
         },
       });
       this.lastSaveSkipped = skipped;
-      this.setOpProgress("Writing document…", 0.95);
-      // db.export() already returns a standalone Uint8Array; avoid duplicating
-      // the whole multi-hundred-MB buffer with bytes.slice().
-      const blobPart: BlobPart =
-        bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-          ? bytes.buffer
-          : bytes.slice().buffer;
-      return this.writePortableBytes(
-        new Blob([blobPart], { type: "application/vnd.sqlite3" }),
-        this.docRnodeName(),
-        pickerType,
-        "rnode",
-        target
-      );
+      this.setOpProgress("Writing document…", 0.1);
+      // Awaited here: the progress bar stays up until the file is written.
+      return await this.writePortableBytes(file, this.docRnodeName(), pickerType, "rnode", target, {
+        signal,
+        onProgress: (f) => this.setOpProgress("Writing document…", 0.1 + f * 0.9),
+      });
     } finally {
       this.endLongOp();
     }
@@ -2234,7 +2290,10 @@ export class EditorStore {
     // open, then hang the first tree walk or corrupt the next edit, and in
     // production nothing checked it.
     for (const n of Object.values(nodes)) n.childrenIds = n.childrenIds.filter((c) => !!nodes[c]);
-    sheet.relationships = sheet.relationships.filter((r) => !!r && !!nodes[r.fromId] && !!nodes[r.toId]);
+    // An arrow may also end on a group: those ends are boundary ids.
+    const groupIds = new Set(sheet.boundaries.map((g) => g?.id));
+    const isEnd = (id: string): boolean => !!nodes[id] || groupIds.has(id);
+    sheet.relationships = sheet.relationships.filter((r) => !!r && isEnd(r.fromId) && isEnd(r.toId));
     try {
       validateSheet(sheet);
     } catch (e) {
@@ -2615,7 +2674,9 @@ export class EditorStore {
     // and left no way to leave a topic deliberately blank. Emptiness is now a
     // state the renderer draws a hint over; Delete is what removes topics.
     const plain = runsToPlain(clean);
-    if (plain !== original.title || !runsEqual(clean, original.titleRuns)) {
+    // Empty before and after is no change: "no runs" against "one empty run"
+    // used to leave an undo step that did nothing.
+    if (plain !== original.title || (plain !== "" && !runsEqual(clean, original.titleRuns))) {
       // A long text (a paste, mostly) would make a narrow tower: the box gets
       // a reading width in the same history entry as the text.
       const width = plain.length > original.title.length ? this.fittedTextWidth({ ...node, title: plain, titleRuns: clean }) : null;
@@ -2884,21 +2945,15 @@ export class EditorStore {
     if (page && node.parentId === page) {
       const treeParent = this.sheet.relationships.find((r) => r.tree && r.toId === node.id)?.fromId;
       let id: string | null = null;
-      if (treeParent && this.model.node(treeParent)?.parentId === page) id = this.diagramTab(treeParent);
+      if (treeParent && this.model.node(treeParent)?.parentId === page) id = this.diagramTab(treeParent, node.id);
       else {
-        const at = node.style.freeformPosition ?? { x: FREEFORM_PADDING, y: FREEFORM_HEADER + FREEFORM_PADDING };
-        const h = measureNode(node, this.measurer, imageResolver(this.sheet)).h;
-        id = uid("n");
-        const pageNode = this.model.requireNode(page);
-        this.execOps([makeOp<Op & { type: "createNode" }>("createNode", {
-          id, nodeType: "subtopic", parentId: page, index: pageNode.childrenIds.length,
-          title: "", titleRuns: [{ text: "" }],
-          style: { ...this.diagramChildStyle(node), freeformPosition: { x: at.x, y: at.y + h + DIAGRAM_SIBLING } },
-          position: { x: pageNode.position.x + at.x, y: pageNode.position.y + at.y + h + DIAGRAM_SIBLING, manual: false },
-        })]);
-        this.settleLayoutNow();
+        id = this.diagramShapeBelow(node);
       }
       if (id) this.startEdit(id);
+      return;
+    }
+    if (page && this.inDiagramContainer(node)) {
+      this.startEdit(this.diagramShapeBelow(node));
       return;
     }
     if (node.type === "central") return this.createChild();
@@ -2916,6 +2971,80 @@ export class EditorStore {
     // mount on the provisional position and the topic would appear to jump.
     this.settleLayoutNow();
     this.startEdit(id);
+  }
+
+  /** Diagram: a shape lying directly in a container of the page (a nested canvas). */
+  private inDiagramContainer(node: MindNode): boolean {
+    const page = this.diagramPageId();
+    return !!page && !!node.parentId && node.parentId !== page && !!this.model.node(node.parentId)?.style.freeform;
+  }
+
+  /**
+   * The first free place for a w x h box in canvas `canvasId`, straight down
+   * from the local point (x, y): below whatever shapes already stand there.
+   * Frames do not count — things are meant to stand inside them.
+   */
+  private freeSlotBelow(canvasId: string, x: number, y: number, w: number, h: number): { x: number; y: number } {
+    const resolve = imageResolver(this.sheet);
+    const boxes = this.model.requireNode(canvasId).childrenIds.flatMap((cid, index) => {
+      const c = this.model.requireNode(cid);
+      return c.style.frame ? [] : [{ ...freeformOffset(c, index), ...measureNode(c, this.measurer, resolve) }];
+    }).filter((b) => b.x < x + w && b.x + b.w > x).sort((a, b) => a.y - b.y);
+    // Top to bottom, so one pass is enough: y only ever grows.
+    for (const b of boxes) if (b.y < y + h && b.y + b.h > y) y = b.y + b.h + DIAGRAM_SIBLING;
+    return { x, y };
+  }
+
+  /** Diagram: Enter on a shape with no Tab parent: an empty shape like it, in the first free place below. */
+  private diagramShapeBelow(node: MindNode): string {
+    const canvas = this.model.requireNode(node.parentId!);
+    const id = uid("n");
+    const style = this.diagramChildStyle(node);
+    const resolve = imageResolver(this.sheet);
+    const at = freeformOffset(node, canvas.childrenIds.indexOf(node.id));
+    const size = measureNode({ ...node, id, title: "", titleRuns: [{ text: "" }], style, childrenIds: [] } as MindNode, this.measurer, resolve);
+    const slot = this.freeSlotBelow(canvas.id, at.x, at.y + measureNode(node, this.measurer, resolve).h + DIAGRAM_SIBLING, size.w, size.h);
+    this.execOps([makeOp<Op & { type: "createNode" }>("createNode", {
+      id, nodeType: "subtopic", parentId: canvas.id, index: canvas.childrenIds.length,
+      title: "", titleRuns: [{ text: "" }],
+      style: { ...style, freeformPosition: slot },
+      position: { x: canvas.position.x + slot.x, y: canvas.position.y + slot.y, manual: false },
+    })]);
+    this.settleLayoutNow();
+    return id;
+  }
+
+  /**
+   * Diagram: Tab on a shape inside a container: a new shape to its right, in
+   * the same container, joined by an ordinary arrow. The Tab tree and its
+   * layout belong to the page only, so this shape can be moved by hand.
+   */
+  private diagramContainerChild(node: MindNode): string {
+    const canvas = this.model.requireNode(node.parentId!);
+    const id = uid("n");
+    const style = this.diagramTabChildStyle(1);
+    const { w, h } = FREEFORM_SHAPE_SIZES.rect;
+    const at = freeformOffset(node, canvas.childrenIds.indexOf(node.id));
+    const size = measureNode(node, this.measurer, imageResolver(this.sheet));
+    const minY = FREEFORM_HEADER;
+    const slot = this.freeSlotBelow(canvas.id, at.x + size.w + DIAGRAM_LEVEL, Math.max(minY, Math.round(at.y + size.h / 2 - h / 2)), w, h);
+    this.execOps([
+      makeOp<Op & { type: "createNode" }>("createNode", {
+        id, nodeType: "subtopic", parentId: canvas.id, index: canvas.childrenIds.length,
+        title: "", titleRuns: [{ text: "" }],
+        style: { ...style, freeformPosition: slot },
+        position: { x: canvas.position.x + slot.x, y: canvas.position.y + slot.y, manual: false },
+      }),
+      makeOp<Op & { type: "createRelationship" }>("createRelationship", {
+        relationship: {
+          id: uid("rel"), fromId: node.id, toId: id,
+          connector: "elbow", lineStyle: "solid", endArrow: "triangle",
+          fromAnchor: { x: 1, y: 0.5 }, toAnchor: { x: 0, y: 0.5 },
+        },
+      }),
+    ]);
+    this.settleLayoutNow();
+    return id;
   }
 
   /**
@@ -3084,6 +3213,8 @@ export class EditorStore {
     if (!idx || idx.sheet !== this.sheet) return;
     if (op.type === "createRelationship") {
       if (!op.relationship.tree) return;
+      // Put in the middle of the list, not at its end: rebuild in order.
+      if (op.index !== undefined) { this.diagramTreeIdx = null; return; }
       const r = op.relationship;
       idx.inTree.add(r.fromId);
       idx.inTree.add(r.toId);
@@ -3524,8 +3655,10 @@ export class EditorStore {
    * one column per level, centred on its parent, 60 px between levels and
    * 30 px between siblings. Tab children have no place of their own: the
    * layout always decides it, as for mind-map topics. One history entry for all of it.
+   * `afterId`: a child of `parentId` the new one goes right after (Enter);
+   * without it, the new one is the last.
    */
-  diagramTab(parentId: string): string | null {
+  diagramTab(parentId: string, afterId?: string): string | null {
     const page = this.diagramPageId();
     const parent = this.model.node(parentId);
     if (!page || !parent || parent.parentId !== page) return null;
@@ -3544,8 +3677,11 @@ export class EditorStore {
     const idx = this.getDiagramTreeIndex();
     const kidsOf = (nid: string): string[] => {
       const kids = idx?.children.get(nid) ?? [];
-      return nid === parentId ? [...kids, id] : kids;
+      if (nid !== parentId) return kids;
+      const i = afterId ? kids.lastIndexOf(afterId) + 1 : 0;
+      return i > 0 ? [...kids.slice(0, i), id, ...kids.slice(i)] : [...kids, id];
     };
+    const after = afterId ? this.sheet.relationships.findIndex((r) => r.tree && r.fromId === parentId && r.toId === afterId) : -1;
     // From the top of the tree, not from the parent: the parent's column may
     // have grown past its own slot, and its siblings' branches must make room.
     const posOf = this.diagramTreePositions(this.diagramTreeTop(parentId), { id, size: sizeOf(id), kids: kidsOf });
@@ -3565,6 +3701,7 @@ export class EditorStore {
         connector: "elbow", lineStyle: "solid", endArrow: "triangle",
         fromAnchor: { x: 1, y: 0.5 }, toAnchor: { x: 0, y: 0.5 },
       },
+      ...(after >= 0 ? { index: after + 1 } : {}),
     }));
     for (const [nid, at] of posOf) {
       if (nid === id) continue;
@@ -3589,6 +3726,10 @@ export class EditorStore {
     if (page && node.id === page) return this.toast("Select a shape to add a child to it");
     if (page && node.parentId === page) {
       this.diagramTab(node.id);
+      return;
+    }
+    if (this.inDiagramContainer(node)) {
+      this.diagramContainerChild(node);
       return;
     }
     const type: NodeType = node.type === "central" ? "main" : "subtopic";
@@ -3620,6 +3761,11 @@ export class EditorStore {
     if (page && parent.parentId === page) {
       const id = this.diagramTab(parentId);
       if (id) this.startEdit(id);
+      return id;
+    }
+    if (this.inDiagramContainer(parent)) {
+      const id = this.diagramContainerChild(parent);
+      this.startEdit(id);
       return id;
     }
     const type: NodeType = parent.type === "central" ? "main" : "subtopic";
@@ -3736,9 +3882,10 @@ export class EditorStore {
    * connected edge an arrow, in ONE history entry (one Ctrl+Z removes it all)
    * and the canvas grows to hold it (execOps). An empty canvas takes it at its
    * top-left; one with content takes it below what is already there. The new
-   * items end up selected, so a drag moves the whole diagram.
+   * items end up selected, so a drag moves the whole diagram. `pictures`: the
+   * embedded pictures, already stored, by the id of the box showing them.
    */
-  importDrawio(canvasId: string, diagram: DrawioDiagram): { shapes: number; arrows: number } | null {
+  importDrawio(canvasId: string, diagram: DrawioDiagram, pictures?: Map<string, AttachmentInfo>): { shapes: number; arrows: number } | null {
     const canvas = this.model.node(canvasId);
     if (!canvas?.style.freeform || diagram.vertices.length === 0) return null;
     const resolve = imageResolver(this.sheet);
@@ -3764,6 +3911,9 @@ export class EditorStore {
     const world = new Map<string, { x: number; y: number }>();
     const nextIndex = new Map<string, number>([[canvasId, canvas.childrenIds.length]]);
     const ops: Op[] = [];
+    const cards = new Map([...(pictures?.values() ?? [])].map((c) => [c.id, c]));
+    for (const a of this.sheet.attachments) cards.delete(a.id);
+    if (cards.size) ops.push(makeOp<Op & { type: "setAttachments" }>("setAttachments", { attachments: [...this.sheet.attachments, ...cards.values()], prev: this.sheet.attachments }));
     for (const v of diagram.vertices) {
       const id = uid("n");
       idMap.set(v.id, id);
@@ -3801,6 +3951,18 @@ export class EditorStore {
       if (v.italic) style.italic = true;
       if (v.underline) style.underline = true;
       if (v.opacity !== undefined) style.opacity = v.opacity;
+      const card = pictures?.get(v.id);
+      if (card && card.w > 0 && card.h > 0) {
+        style.image = card.id;
+        const k = Math.min(v.w / card.w, v.h / card.h);
+        style.imageWidth = Math.max(1, Math.round(card.w * k));
+        if (v.shape === "none") {
+          // The picture is the item: fitted in its draw.io box, centred there.
+          delete style.width;
+          delete style.height;
+          style.freeformPosition = { x: px + Math.round((v.w - card.w * k) / 2), y: py + Math.round((v.h - card.h * k) / 2) };
+        }
+      }
       ops.push(makeOp<Op & { type: "createNode" }>("createNode", {
         id, nodeType: "subtopic", parentId, index,
         title: v.label, titleRuns: v.label ? [{ text: v.label }] : [],
@@ -3859,17 +4021,29 @@ export class EditorStore {
       trace.ignored("paste:drawio", "unreadable or empty diagram");
       return "failed";
     }
+    // The embedded pictures first: the same one on many boxes is stored once.
+    const pictures = new Map<string, AttachmentInfo>();
+    let lostPictures = diagram.vertices.filter((v) => v.linkedPicture).length;
+    const uses = new Map<string, string[]>();
+    for (const v of diagram.vertices) if (v.picture) uses.set(v.picture, [...(uses.get(v.picture) ?? []), v.id]);
+    await Promise.all([...uses].map(async ([uri, ids]) => {
+      const blob = pictureBlob(uri);
+      const res = blob ? await this.importToCard(blob) : null;
+      if (res?.ok) for (const id of ids) pictures.set(id, res.card);
+      else lostPictures += ids.length;
+    }));
+    if (this.sheet !== sheet || (target && !this.model.node(target.id))) return "failed";
     let canvasId = target?.style.freeform ? target.id : target ? freeformOwner(this.sheet, target.id) : null;
     if (!canvasId) {
       const parent = target ?? this.model.rootNode;
       this.createFreeformTopic(parent.id);
       canvasId = this.state.selection[0] ?? null;
     }
-    const done = canvasId ? this.importDrawio(canvasId, diagram) : null;
+    const done = canvasId ? this.importDrawio(canvasId, diagram, pictures) : null;
     if (!done) return "failed";
     const skipped = diagram.skippedEdges ? ` (${diagram.skippedEdges} loose arrow${diagram.skippedEdges === 1 ? "" : "s"} skipped)` : "";
     const cut = (diagram.truncated ? " — the diagram was cut off, so its end is missing" : "") + (diagram.pages ? ` (page 1 of ${diagram.pages})` : "");
-    this.toast(`Imported ${done.shapes} shape${done.shapes === 1 ? "" : "s"} and ${done.arrows} arrow${done.arrows === 1 ? "" : "s"}${skipped}${cut}`);
+    this.toast(`Imported ${done.shapes} shape${done.shapes === 1 ? "" : "s"} and ${done.arrows} arrow${done.arrows === 1 ? "" : "s"}${skipped}${lostPictures ? ` — ${lostPictures} picture${lostPictures === 1 ? " is" : "s are"} missing (only embedded pictures are imported)` : ""}${cut}`);
     return "done";
   }
 
@@ -3881,6 +4055,75 @@ export class EditorStore {
     if (isDiagramPage(sheet, parentId) && this.offDiagramPaper(x, y, "image")) return;
     if (!sheet.attachments.some((a) => a.id === res.card.id)) sheet.attachments.push({ ...res.card });
     this.createFreeformItem(parentId, x, y, "", res.card.id);
+  }
+
+  /**
+   * Many pictures into a canvas at once: imported in parallel, laid out as a
+   * grid from the point (rows as tall as their tallest picture), one history
+   * entry, all selected so a drag moves the lot.
+   */
+  async addFreeformImageFiles(parentId: string, files: (Blob & { name?: string })[], x: number, y: number): Promise<void> {
+    if (files.length === 1) return this.addFreeformImageFile(parentId, files[0], x, y);
+    const sheet = this.sheet;
+    if (files.length === 0 || (isDiagramPage(sheet, parentId) && this.offDiagramPaper(x, y, "image"))) return;
+    const { cards, failed, reason, cancelled } = await this.importFilesBatch(files);
+    if (this.sheet !== sheet) return void this.toast("The document changed before the pictures arrived");
+    const parent = this.model.node(parentId);
+    if (!parent?.style.freeform) return;
+    if (cards.length > 0) {
+      const have = new Set(sheet.attachments.map((a) => a.id));
+      const W = 180, GAP = 24, cols = Math.ceil(Math.sqrt(cards.length));
+      const onPage = isDiagramPage(sheet, parentId);
+      const left = Math.round(x - parent.position.x), top = Math.round(y - parent.position.y);
+      const x0 = onPage ? left : Math.max(FREEFORM_PADDING, left);
+      let rowY = onPage ? top : Math.max(FREEFORM_HEADER + FREEFORM_PADDING, top);
+      const ops: Op[] = [];
+      const items: { id: string; box: Box }[] = [];
+      for (let i = 0; i < cards.length; i += cols) {
+        const row = cards.slice(i, i + cols);
+        const heights = row.map((c) => (c.w > 0 ? Math.round((W * c.h) / c.w) : 120));
+        row.forEach((card, c) => {
+          if (!have.has(card.id)) { have.add(card.id); sheet.attachments.push({ ...card }); }
+          const id = uid("n"), at = { x: x0 + c * (W + GAP), y: rowY };
+          const world = { x: parent.position.x + at.x, y: parent.position.y + at.y };
+          ops.push(makeOp<Op & { type: "createNode" }>("createNode", {
+            id, nodeType: "subtopic", parentId, index: parent.childrenIds.length + i + c,
+            title: "", titleRuns: [{ text: "" }],
+            style: { freeformPosition: at, image: card.id, imageWidth: W, shape: "none" },
+            position: { ...world, manual: false },
+          }));
+          items.push({ id, box: { ...world, w: W, h: heights[c] } });
+        });
+        rowY += Math.max(...heights) + GAP;
+      }
+      ops.push(...this.groupAdoptOps(items));
+      this.execOps(ops);
+      this.settleLayoutNow();
+      this.selectMany(items.map((it) => it.id));
+      trace.applied("image:batch", { parentId, added: cards.length, failed });
+    }
+    const added = `${cards.length} picture${cards.length === 1 ? "" : "s"} added`;
+    if (cancelled) this.toast(cards.length ? `Import cancelled — ${added}` : "Import cancelled");
+    else if (failed) this.toast(`${added}, ${failed} refused${reason ? ` — ${reason}` : ""}`);
+    else this.toast(added);
+  }
+
+  /** Several pictures pasted at once: a gallery takes them as cells, a canvas as a grid. */
+  async pasteImageFiles(files: (Blob & { name?: string })[]): Promise<void> {
+    const node = files.length > 1 ? this.imagePasteTarget() : undefined;
+    const canvas = node && !node.style.gallery ? (node.style.freeform ? node.id : freeformOwner(this.sheet, node.id)) : null;
+    if (node?.style.gallery) {
+      const res = await this.addGalleryImageFiles(node.id, files);
+      if (res.failed > 0) this.toast(`${res.added} added, ${res.failed} refused${res.reason ? ` — ${res.reason}` : ""}`);
+    } else if (canvas) {
+      const at = this.pointerIn(canvas) ?? (isDiagramPage(this.sheet, canvas)
+        ? this.clampToDiagramPaper(this.state.camera.x, this.state.camera.y)
+        : { x: node!.position.x + 24, y: node!.position.y + 24 });
+      await this.addFreeformImageFiles(canvas, files, at.x, at.y);
+    } else if (files.length > 0) {
+      const ok = await this.pasteImageFile(files[0]);
+      if (ok && files.length > 1) this.toast(`Pasted the first of ${files.length} pictures — a topic takes one at a time`);
+    }
   }
 
   /** Capture a subtree into a canvas in one reversible history entry. */
@@ -5944,7 +6187,12 @@ export class EditorStore {
     const fullMeta: AssetMeta = { ...imported.meta, id: imported.id };
     if (write) write(imported.id, imported.levels, fullMeta);
     else {
-      await getAssetStore().putUnderId(imported.id, imported.levels, fullMeta);
+      try {
+        await getAssetStore().putUnderId(imported.id, imported.levels, fullMeta);
+      } catch (err) {
+        trace.error("import:store", String(err));
+        return { ok: false, reason: storeFailure(err) };
+      }
       void ensureStoragePersistent();
     }
     return {
@@ -5981,13 +6229,16 @@ export class EditorStore {
     const WRITE_BATCH = 16;
     let pending: { id: string; levels: ImportedImage["levels"]; meta: AssetMeta }[] = [];
     const writes: Promise<void>[] = [];
+    const unstored = new Map<string, string>();
     const flush = (): void => {
       if (pending.length === 0) return;
       const chunk = pending;
       pending = [];
-      const p = assetStore.putMany!(chunk);
-      p.catch(() => { /* reported by the Promise.all below */ });
-      writes.push(p);
+      // A batch that cannot be written loses its own pictures, not the others.
+      writes.push(assetStore.putMany!(chunk).then(() => {}, (err: unknown) => {
+        trace.error("import:store", String(err));
+        for (const item of chunk) unstored.set(item.id, storeFailure(err));
+      }));
     };
     const write = files.length > 1 && typeof assetStore.putMany === "function"
       ? (id: string, levels: ImportedImage["levels"], meta: AssetMeta): void => {
@@ -6016,10 +6267,11 @@ export class EditorStore {
       let failed = 0;
       let reason: string | undefined;
       for (const res of results) {
-        if (res.ok) cards.push(res.card);
+        const lost = res.ok ? unstored.get(res.card.id) : res.reason;
+        if (res.ok && lost === undefined) cards.push(res.card);
         else {
           failed++;
-          if (reason === undefined) reason = res.reason;
+          if (reason === undefined) reason = lost;
         }
       }
       return { cards, failed, reason, cancelled: signal?.aborted ?? false };
@@ -7357,13 +7609,29 @@ export class EditorStore {
     }
     const parent = this.model.requireNode(node.parentId);
     const index = parent.childrenIds.indexOf(node.id) + 1;
-    const source = this.model.subtreeIds(node.id).map((id) => this.model.node(id)!).filter(Boolean);
     // A canvas item (a diagram shape) is duplicated 24 px down-right of
-    // itself, not at the canvas's (24, 60) corner.
-    const place = freeformOwner(this.sheet, node.id)
-      ? { origin: { x: node.position.x + 24, y: node.position.y + 24 }, rootPos: node.position }
-      : undefined;
-    const ops = this.remapOps(source, parent.id, index, node.type, place);
+    // itself, not at the canvas's (24, 60) corner. A diagram shape brings the
+    // Tab tree grown from it, as Copy, Cut and a drag do.
+    const inCanvas = !!freeformOwner(this.sheet, node.id);
+    const ops: Op[] = [];
+    const remapped = new Map<string, string>();
+    [node.id, ...this.diagramFollowers(node.id)].forEach((id, i) => {
+      const root = this.model.requireNode(id);
+      const source = this.model.subtreeIds(id).map((sid) => this.model.node(sid)!).filter(Boolean);
+      const place = inCanvas ? { origin: { x: root.position.x + 24, y: root.position.y + 24 }, rootPos: root.position } : undefined;
+      ops.push(...this.remapOps(source, parent.id, index + i, root.type, place));
+      for (const [from, to] of this.lastRemap) remapped.set(from, to);
+    });
+    // The arrows between the copied shapes, in their order (the column order).
+    for (const rel of this.sheet.relationships) {
+      const from = remapped.get(rel.fromId), to = remapped.get(rel.toId);
+      if (!from || !to) continue;
+      const owner = endpointFreeformOwner(this.sheet, rel.fromId);
+      // Bends are measured from the canvas: they move with the copies, unless
+      // that canvas was copied too.
+      const waypoints = owner && !remapped.has(owner) ? rel.waypoints?.map((p) => ({ x: p.x + 24, y: p.y + 24 })) : rel.waypoints;
+      ops.push(makeOp<Op & { type: "createRelationship" }>("createRelationship", { relationship: { ...rel, id: uid("rel"), fromId: from, toId: to, ...(waypoints ? { waypoints } : {}) } }));
+    }
     if (ops.length) this.execOps(ops);
   }
 
@@ -7412,7 +7680,16 @@ export class EditorStore {
     const canvasId = freeformOwner(this.sheet, originId);
     const sameCanvas = canvasId && (source || roots.every((id) => freeformOwner(this.sheet, id) === canvasId));
     const canvas = sameCanvas ? this.model.requireNode(canvasId!) : undefined;
-    const data: TopicClipboard = { rootId: roots[0], rootIds: roots, nodes, relationships: this.sheet.relationships.filter((rel) => selectedIds.has(rel.fromId) && selectedIds.has(rel.toId)), attachments,
+    const relationships = this.sheet.relationships.filter((rel) => selectedIds.has(rel.fromId) && selectedIds.has(rel.toId));
+    const bendOrigins: Record<string, { x: number; y: number }> = {};
+    for (const rel of relationships) {
+      const owner = rel.waypoints?.length ? freeformOwner(this.sheet, rel.fromId) : null;
+      if (!owner || selectedIds.has(owner)) continue;
+      const { x, y } = this.model.requireNode(owner).position;
+      bendOrigins[rel.id] = { x, y };
+    }
+    const data: TopicClipboard = { rootId: roots[0], rootIds: roots, nodes, relationships, attachments,
+      ...(Object.keys(bendOrigins).length ? { bendOrigins } : {}),
       ...(canvas ? { canvas: { id: canvas.id, x: canvas.position.x, y: canvas.position.y } } : {}) };
     const payload = JSON.stringify({ app: "r-node", payload: data });
     const byId = new Map(nodes.map((node) => [node.id, node]));
@@ -8019,12 +8296,35 @@ export class EditorStore {
     }
     for (const rel of payload.relationships ?? []) {
       const from = remapped.get(rel.fromId), to = remapped.get(rel.toId);
-      if (from && to) ops.push(makeOp<Op & { type: "createRelationship" }>("createRelationship", { relationship: { ...rel, id: uid("rel"), fromId: from, toId: to } }));
+      if (!from || !to) continue;
+      const copy: Relationship = { ...rel, id: uid("rel"), fromId: from, toId: to };
+      if (rel.waypoints?.length) {
+        // Bends are measured from the canvas holding the source. When that
+        // canvas was not copied along they need the shift the shapes got;
+        // between a map and a canvas they have no meaning and are dropped.
+        const was = payload.bendOrigins?.[rel.id];
+        if (was && anchorNode.style.freeform) {
+          const dx = was.x + origin.x - minX - anchorNode.position.x, dy = was.y + origin.y - minY - anchorNode.position.y;
+          copy.waypoints = rel.waypoints.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+        } else if (was || (anchorNode.style.freeform && !this.ownerInPayload(rel.fromId, sourceById))) delete copy.waypoints;
+      }
+      ops.push(makeOp<Op & { type: "createRelationship" }>("createRelationship", { relationship: copy }));
     }
     this.execOps(ops);
     this.settleLayoutNow();
     this.selectMany(roots.map((id) => remapped.get(id)!));
     this.toast("Pasted");
+  }
+
+  /** Whether the canvas holding a clipboard node is in the clipboard too. */
+  private ownerInPayload(id: string, nodes: Map<string, MindNode>): boolean {
+    const seen = new Set<string>();
+    for (let n = nodes.get(id); n?.parentId && !seen.has(n.id); ) {
+      seen.add(n.id);
+      n = nodes.get(n.parentId);
+      if (n?.style.freeform) return true;
+    }
+    return false;
   }
 
   private lastRemap = new Map<string, string>();
@@ -8059,6 +8359,15 @@ export class EditorStore {
         : n.style.freeformPosition ?? { x: n.position.x - (oldParent?.position.x ?? 0), y: n.position.y - (oldParent?.position.y ?? 0) };
       return { ...n.style, freeformPosition: offset };
     };
+    // Everything else a topic holds. Clipboard text may come from elsewhere:
+    // anything not of the right type is left out.
+    const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : []);
+    const carried = (n: MindNode): { notes: string; labels: string[]; markers: string[]; collapsed: boolean } => ({
+      notes: typeof n.notes === "string" ? n.notes : "",
+      labels: strings(n.labels),
+      markers: strings(n.markers),
+      collapsed: n.collapsed === true,
+    });
     const idMap = new Map<string, string>();
     this.lastRemap = idMap;
     const ops: Op[] = [];
@@ -8077,6 +8386,7 @@ export class EditorStore {
         style: localStyle(srcRoot, true),
         task: srcRoot.task,
         position: placed(srcRoot),
+        ...carried(srcRoot),
       })
     );
     const queue = [srcRoot];
@@ -8098,6 +8408,7 @@ export class EditorStore {
             style: localStyle(c, false),
             task: c.task,
             position: placed(c),
+            ...carried(c),
           })
         );
         queue.push(c);

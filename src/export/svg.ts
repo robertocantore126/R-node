@@ -47,7 +47,7 @@ import {
   wrapRunLines,
   type TextMeasurer,
 } from "../layout/measure";
-import { headLen, headShape, relationshipRoute, relHeads, relWidth, routeEnv, type HeadShape, type RouteEnv } from "../layout/relationship";
+import { headLen, headShape, relationshipRoute, relHeads, relLabelHeight, relLabelLines, REL_LABEL_LINE, relWidth, routeEnv, type HeadShape, type RouteEnv } from "../layout/relationship";
 
 export interface SvgExportOptions {
   measurer: TextMeasurer;
@@ -266,11 +266,13 @@ function relationship(rel: Relationship, byId: Map<string, Box>, color: string, 
   if (rel.label) {
     const mx = route.mid.x, my = route.mid.y;
     // Width is estimated (the canvas measures it); close enough for a chip.
-    const w = rel.label.length * 7 + 10;
-    parts.push(`<rect x="${n3(mx - w / 2)}" y="${n3(my - 10)}" width="${n3(w)}" height="20" fill="#ffffff"/>`);
-    parts.push(
-      `<text x="${n3(mx)}" y="${n3(my + 0.5)}" text-anchor="middle" dominant-baseline="middle" font-size="12" font-weight="600" fill="${esc(color)}">${esc(rel.label)}</text>`
-    );
+    const lines = relLabelLines(rel.label);
+    const w = Math.max(...lines.map((l) => l.length)) * 7 + 10;
+    const h = relLabelHeight(lines.length);
+    parts.push(`<rect x="${n3(mx - w / 2)}" y="${n3(my - h / 2)}" width="${n3(w)}" height="${n3(h)}" fill="#ffffff"/>`);
+    lines.forEach((l, i) => parts.push(
+      `<text x="${n3(mx)}" y="${n3(my + 0.5 + (i - (lines.length - 1) / 2) * REL_LABEL_LINE)}" text-anchor="middle" dominant-baseline="middle" font-size="12" font-weight="600" fill="${esc(color)}">${esc(l)}</text>`
+    ));
   }
   return parts.join("");
 }

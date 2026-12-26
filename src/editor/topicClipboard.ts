@@ -7,6 +7,9 @@ export interface TopicClipboard {
   relationships: Relationship[];
   attachments?: AttachmentInfo[];
   canvas?: { id: string; x: number; y: number };
+  /** Arrow id → the corner its bends are measured from (the canvas holding its
+   *  source), for bent arrows whose canvas is not itself in the payload. */
+  bendOrigins?: Record<string, { x: number; y: number }>;
 }
 
 /** HTML is a standard clipboard format; arbitrary text/rnode is often rejected. */

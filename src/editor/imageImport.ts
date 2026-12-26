@@ -170,6 +170,24 @@ export async function rasterizeSvg(file: Blob): Promise<Blob> {
   }
 }
 
+/** SVGs are drawn on the main thread, each on a canvas of up to 2048 px: two at
+ *  a time, or dropping a folder of icons held them all in memory at once. */
+const SVG_AT_ONCE = 2;
+let svgRunning = 0;
+const svgWaiting: (() => void)[] = [];
+async function svgTurn<T>(work: () => Promise<T>): Promise<T> {
+  // A finished one hands its place over directly, so the count never drifts.
+  if (svgRunning >= SVG_AT_ONCE) await new Promise<void>((go) => svgWaiting.push(go));
+  else svgRunning++;
+  try {
+    return await work();
+  } finally {
+    const next = svgWaiting.shift();
+    if (next) next();
+    else svgRunning--;
+  }
+}
+
 /** What the import pipeline produces: a content-addressed id + the three levels + metadata. */
 export interface ImportedImage {
   id: string;
@@ -260,7 +278,7 @@ export async function importImageFile(
   // Resolve the type BEFORE choosing the path: a cross-app drag reports an
   // empty type and only the name knows it is an SVG.
   const sourceMime = mime || mimeFromName(file.name ?? "") || "";
-  const prepared = isSvgMime(sourceMime) ? await rasterizeSvg(file) : file;
+  const prepared = isSvgMime(sourceMime) ? await svgTurn(() => rasterizeSvg(file)) : file;
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   const preparedMime = isSvgMime(sourceMime) ? "image/png" : sourceMime;
   return new Promise((resolve, reject) => {

@@ -25,7 +25,8 @@ function adapter(save: (docs: RnodeDocument[]) => Promise<void> = async () => {}
 
 it("a .rnode opened on the web reads as saved, and is in app storage", async () => {
   const doc = DocumentModel.blank("Thesis");
-  const { bytes } = await buildRnodeFile(doc, doc.sheets[0], new IndexedDbAssetStore("open-saved-1"), { sql: await initSqlJs() });
+  const { file } = await buildRnodeFile(doc, doc.sheets[0], new IndexedDbAssetStore("open-saved-1"), { sql: await initSqlJs() });
+    const bytes = new Uint8Array(await (await file.toBlob()).arrayBuffer());
   const storage = adapter();
   const store = new EditorStore(storage);
   pick(bytes.slice().buffer as ArrayBuffer, "Thesis.rnode");

@@ -8,17 +8,18 @@
  * native SQLite, so it runs SQLite itself, compiled to WebAssembly (sql.js),
  * on an in-memory copy of the file.
  *
- * That makes the web flow whole-file, like `.rnode.zip`: open = bytes → DB →
- * document + assets into the IndexedDB store; save = fresh DB → bytes → one
- * write. The schema below MUST stay byte-identical to the Rust `SCHEMA`
+ * That is for opening: bytes → DB → document + assets into the IndexedDB
+ * store. Saving needs no engine: the file is laid out by sqliteWriter.ts around
+ * the stored pictures, which are streamed into it. The schema below MUST stay byte-identical to the Rust `SCHEMA`
  * constant, so a file written here opens on the desktop and vice versa.
  *
  * sql.js is loaded lazily: the WASM (~650 KB) is fetched the first time a
- * `.rnode` is opened or saved, never on app start.
+ * `.rnode` is opened, never on app start or for a save.
  */
 import type { Database, SqlJsStatic } from "sql.js";
 import type { RnodeDocument, Sheet } from "../core/types";
 import { fetchAssetBlobs, fetchAssetMetas, referencedAssetIds, type AssetBlob, type AssetLevel, type AssetMeta, type AssetStore } from "./assets";
+import { writeSqlite, type SqliteFile, type SqlValue } from "./sqliteWriter";
 
 /** Same text as `SCHEMA` in src-tauri/src/lib.rs. */
 const SCHEMA = `
@@ -106,15 +107,25 @@ function levelSize(meta: AssetMeta, level: AssetLevel): { w: number; h: number }
 }
 
 export interface BuiltRnodeFile {
-  bytes: Uint8Array;
+  /** The file, laid out: the pictures are read from the asset store's own
+   *  blobs while it is written. */
+  file: SqliteFile;
   /** Referenced assets that could not be written (missing from the store). */
   skipped: number;
 }
 
+/** The CREATE statements as SQLite keeps them in the file. */
+const TABLE_SQL = new Map(
+  SCHEMA.split(";").map((s) => s.trim()).filter(Boolean).map((s) => {
+    const sql = s.replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ");
+    return [/^CREATE TABLE (\w+)/.exec(sql)![1], sql] as const;
+  })
+);
+
 /**
  * Build a `.rnode` file for one document: the document row plus every
  * referenced asset (three levels + the meta card), exactly what the desktop
- * "Save as…" copies into a new file.
+ * "Save as…" copies into a new file. No picture is read yet: see sqliteWriter.
  */
 export async function buildRnodeFile(
   doc: RnodeDocument,
@@ -122,63 +133,39 @@ export async function buildRnodeFile(
   store: AssetStore,
   hooks: RnodeFileHooks = {}
 ): Promise<BuiltRnodeFile> {
-  const SQL = hooks.sql ?? (await loadSql());
-  const db = new SQL.Database();
-  try {
-    db.exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;");
-    db.exec(SCHEMA);
-    db.run("INSERT OR IGNORE INTO meta (key, value) VALUES ('app', ?), ('schemaVersion', ?)", [APP_NAME, SCHEMA_VERSION]);
-    db.run("INSERT INTO document (id, json) VALUES (1, ?)", [JSON.stringify(doc)]);
-
-    const ids = [...referencedAssetIds(sheet)];
-    const insert = db.prepare("INSERT OR IGNORE INTO assets (id, level, bytes) VALUES (?, ?, ?)");
-    let skipped = 0;
-    const enc = new TextEncoder();
-    const BATCH = 32;
-    let inTx = false;
-    try {
-      if (ids.length > 0) {
-        db.exec("BEGIN");
-        inTx = true;
-      }
-      for (let start = 0; start < ids.length; start += BATCH) {
-        throwIfAborted(hooks.signal);
-        const chunk = ids.slice(start, start + BATCH);
-        const [metas, ...levelMaps] = await Promise.all([
-          fetchAssetMetas(store, chunk),
-          ...LEVELS.map((l) => fetchAssetBlobs(store, chunk, l)),
-        ]);
-        for (const id of chunk) {
-          const meta = metas.get(id);
-          const blobs = levelMaps.map((m) => m.get(id));
-          if (!meta || blobs.some((b) => !b)) {
-            skipped++; // referenced but absent: same rule as the desktop adoptFile
-          } else {
-            for (let l = 0; l < LEVELS.length; l++) {
-              insert.run([id, LEVELS[l], new Uint8Array(await blobs[l]!.arrayBuffer())]);
-            }
-            insert.run([id, "meta", enc.encode(JSON.stringify(meta))]);
-          }
-        }
-        hooks.onProgress?.(Math.min(1, (start + chunk.length) / ids.length));
-      }
-      if (inTx) {
-        db.exec("COMMIT");
-        inTx = false;
-      }
-    } catch (e) {
-      if (inTx) {
-        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
-      }
-      throw e;
-    } finally {
-      insert.free();
-    }
+  const ids = [...referencedAssetIds(sheet)];
+  const assets: SqlValue[][] = [];
+  const enc = new TextEncoder();
+  // The text of this moment, not of the end of the reads below.
+  const json = JSON.stringify(doc);
+  const BATCH = 32;
+  let skipped = 0;
+  for (let start = 0; start < ids.length; start += BATCH) {
     throwIfAborted(hooks.signal);
-    return { bytes: db.export(), skipped };
-  } finally {
-    db.close();
+    const chunk = ids.slice(start, start + BATCH);
+    const [metas, ...levelMaps] = await Promise.all([
+      fetchAssetMetas(store, chunk),
+      ...LEVELS.map((l) => fetchAssetBlobs(store, chunk, l)),
+    ]);
+    for (const id of chunk) {
+      const meta = metas.get(id);
+      const blobs = levelMaps.map((m) => m.get(id));
+      if (!meta || blobs.some((b) => !b)) {
+        skipped++; // referenced but absent: same rule as the desktop adoptFile
+        continue;
+      }
+      LEVELS.forEach((level, l) => assets.push([id, level, blobs[l]!]));
+      assets.push([id, "meta", enc.encode(JSON.stringify(meta))]);
+    }
+    hooks.onProgress?.(Math.min(1, (start + chunk.length) / ids.length));
   }
+  throwIfAborted(hooks.signal);
+  const file = writeSqlite([
+    { name: "meta", sql: TABLE_SQL.get("meta")!, rows: [["app", APP_NAME], ["schemaVersion", SCHEMA_VERSION]], key: [0] },
+    { name: "document", sql: TABLE_SQL.get("document")!, rows: [[null, json]] },
+    { name: "assets", sql: TABLE_SQL.get("assets")!, rows: assets, key: [0, 1] },
+  ]);
+  return { file, skipped };
 }
 
 export type RnodeReadError = "not-rnode" | "invalid-json" | "incompatible-schema";

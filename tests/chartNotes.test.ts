@@ -244,7 +244,8 @@ describe("box notes", () => {
     const noteId = store.addChartNote(id, 3)!;
     store.setEditingDraft("Saw them live");
     store.commitEdit();
-    const { bytes } = await buildRnodeFile(store.doc.doc, store.sheet, new IndexedDbAssetStore("chart-notes-a"), { sql: SQL });
+    const { file } = await buildRnodeFile(store.doc.doc, store.sheet, new IndexedDbAssetStore("chart-notes-a"), { sql: SQL });
+    const bytes = new Uint8Array(await (await file.toBlob()).arrayBuffer());
     const back = await readRnodeFile(bytes, new IndexedDbAssetStore("chart-notes-b"), { sql: SQL });
     if (!back.ok) throw new Error("file did not read back");
     const sheet = back.doc.sheets[0];

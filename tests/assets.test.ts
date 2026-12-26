@@ -322,3 +322,20 @@ describe("storage persistence and batched writes", () => {
     expect(await (await store.get("batch-2", "original"))?.text()).toBe("B2");
   });
 });
+
+describe("small pictures", () => {
+  it("a small picture is stored once and still read at every level", async () => {
+    const db = new IndexedDbAssetStore("once"), blob = new Blob(["12345678"]);
+    const l = { blob, w: 2, h: 2 }, meta: AssetMeta = { id: "x", mime: "image/png", w: 2, h: 2, bytes: 8 };
+    const metaBytes = JSON.stringify(meta).length;
+    await db.putUnderId("x", { original: l, large: l, small: l }, meta);
+    await db.putMany([{ id: "y", levels: { original: l, large: l, small: { ...l, blob: new Blob(["12"]) } }, meta }]);
+    expect(await db.size("x")).toBe(8 + metaBytes);
+    expect(await db.size("y")).toBe(10 + metaBytes);
+    for (const level of ["original", "large", "small"] as const) {
+      expect(await db.get("x", level)).not.toBeNull();
+      expect((await db.getMany(["x", "y"], level)).size).toBe(2);
+    }
+    expect(await db.get("gone", "large")).toBeNull();
+  });
+});

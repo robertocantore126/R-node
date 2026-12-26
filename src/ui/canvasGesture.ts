@@ -26,7 +26,7 @@ export type CanvasGesture =
   | { kind: "group-drag"; nodeId: string; startWorldX: number; startWorldY: number }
   /** A group boundary carried by its title tab, moving all enclosed items together. */
   | { kind: "boundary-drag"; groupId: string; startWorldX: number; startWorldY: number }
-  | { kind: "resize-topic"; nodeId: string; side: "left" | "right"; startWorldX: number; startWidth: number; startX: number }
+  | { kind: "resize-topic"; nodeId: string; side: "left" | "right"; startWorldX: number; startWorldY: number; startWidth: number; startX: number }
   /** A canvas resized from one of its four corners; the start is in screen pixels. */
   | { kind: "resize-freeform"; nodeId: string; corner: "nw" | "ne" | "sw" | "se"; startScreenX: number; startScreenY: number }
   /** An item of a canvas resized from a corner or edge handle. */

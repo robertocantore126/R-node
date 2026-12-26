@@ -73,9 +73,22 @@ export async function sha256Hex(data: BufferSource): Promise<string> {
 interface AssetRecord {
   id: string;
   original: AssetBlob;
-  large: AssetBlob;
-  small: AssetBlob;
+  /** Absent when the original is itself that small: it is not stored twice. */
+  large?: AssetBlob;
+  small?: AssetBlob;
   meta: AssetMeta;
+}
+
+function toRecord(id: string, levels: Record<AssetLevel, AssetBlob>, meta: AssetMeta): AssetRecord {
+  const { original, large, small } = levels;
+  return {
+    id, original, meta,
+    ...(large.blob !== original.blob ? { large } : {}),
+    ...(small.blob !== original.blob ? { small } : {}),
+  };
+}
+function levelBlob(record: AssetRecord | undefined, level: AssetLevel): Blob | null {
+  return (record?.[level] ?? record?.original)?.blob ?? null;
 }
 
 const DEFAULT_DB_NAME = "r-node-assets";
@@ -150,7 +163,7 @@ export class IndexedDbAssetStore implements AssetStore {
 
   async putUnderId(id: string, levels: Record<AssetLevel, AssetBlob>, meta: AssetMeta): Promise<void> {
     const db = await this.db();
-    const record: AssetRecord = { id, ...levels, meta };
+    const record = toRecord(id, levels, meta);
     // Existence check and write in ONE readwrite transaction: two concurrent
     // puts of identical content cannot both pass the check. Content-addressed
     // first write wins — an existing id is returned as-is, never rewritten.
@@ -183,7 +196,7 @@ export class IndexedDbAssetStore implements AssetStore {
       for (const item of items) {
         if (seen.has(item.id)) continue;
         seen.add(item.id);
-        const record: AssetRecord = { id: item.id, ...item.levels, meta: item.meta };
+        const record = toRecord(item.id, item.levels, item.meta);
         const getReq = s.get(item.id);
         getReq.onsuccess = () => {
           if (getReq.result === undefined) s.put(record);
@@ -217,7 +230,7 @@ export class IndexedDbAssetStore implements AssetStore {
 
   async get(id: string, level: AssetLevel): Promise<Blob | null> {
     const record = await txGet<AssetRecord>(await this.db(), id);
-    return record?.[level]?.blob ?? null;
+    return levelBlob(record, level);
   }
 
   /** One level of many assets in ONE read transaction (a zoom-out needs hundreds). */
@@ -225,7 +238,7 @@ export class IndexedDbAssetStore implements AssetStore {
     const out = new Map<string, Blob>();
     const records = await this.getRecords(ids);
     for (const [id, rec] of records) {
-      const blob = rec[level]?.blob;
+      const blob = levelBlob(rec, level);
       if (blob) out.set(id, blob);
     }
     return out;
@@ -253,8 +266,8 @@ export class IndexedDbAssetStore implements AssetStore {
     // (JSON.stringify), so the two backends agree on the weight.
     return (
       record.original.blob.size +
-      record.large.blob.size +
-      record.small.blob.size +
+      (record.large?.blob.size ?? 0) +
+      (record.small?.blob.size ?? 0) +
       new TextEncoder().encode(JSON.stringify(record.meta)).length
     );
   }

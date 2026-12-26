@@ -51,6 +51,16 @@ export function relWidth(rel: Pick<Relationship, "width">): number {
   return Math.max(0.5, Math.min(12, rel.width ?? REL_WIDTH));
 }
 
+/** An arrow's label, line by line (a draw.io label can have several). */
+export function relLabelLines(label: string): string[] {
+  return label.split(/\r?\n/);
+}
+/** Line pitch of an arrow's label, and the height of the chip under it. */
+export const REL_LABEL_LINE = 15;
+export function relLabelHeight(lines: number): number {
+  return 20 + (lines - 1) * REL_LABEL_LINE;
+}
+
 /** The heads actually drawn — older documents only have `bidirectional`. */
 export function relHeads(rel: Pick<Relationship, "startArrow" | "endArrow" | "bidirectional">): { start: ArrowHead; end: ArrowHead } {
   return { start: rel.startArrow ?? (rel.bidirectional ? "triangle" : "none"), end: rel.endArrow ?? "triangle" };

@@ -15,7 +15,7 @@ import { displayedMistakeNodes, drawQuizMistakeArrow } from "./quizMarkers";
  * of the node being edited so the overlay doesn't double-paint.
  */
 import type { Group, ImageSlot, MindNode, RelAnchor, Relationship, ResolvedBorder, Sheet, ShapePart, StructureType, Orientation, Summary, TextRun } from "../core/types";
-import { buildObstacleIndex, connectHandles, headLen, headShape, queryObstacles, REL_END_R, relationshipRoute, relHeads, relWidth, routeDistance, routeEnv, bendHandles, boxesMid, worldWaypoints, type ObstacleIndex, type RouteEnv, type HeadShape, type Rect, type RelRoute, type BendHandle } from "../layout/relationship";
+import { buildObstacleIndex, connectHandles, headLen, headShape, queryObstacles, REL_END_R, relationshipRoute, relHeads, relLabelHeight, relLabelLines, REL_LABEL_LINE, relWidth, routeDistance, routeEnv, bendHandles, boxesMid, worldWaypoints, type ObstacleIndex, type RouteEnv, type HeadShape, type Rect, type RelRoute, type BendHandle } from "../layout/relationship";
 import { borderDash, BRANCH_STROKE, DEFAULT_GROUP_BORDER_WIDTH, DEFAULT_NODE_BORDER_WIDTH, GROUP_FILL_ALPHA, groupDash, groupLabel } from "../core/types";
 import { groupBoxes, groupRadius, groupShown, wavePoints, type Box, type GroupBox } from "../layout/groups";
 import { nodeImageIds } from "../core/ops";
@@ -208,10 +208,11 @@ function buildPlacedGrid(placed: Placed[]): PlacedGrid | null {
   for (let i = 0; i < placed.length; i++) {
     const p = placed[i];
     p.order = i;
-    const gx0 = Math.floor(p.x / GRID_CELL);
-    const gx1 = Math.floor((p.x + p.w) / GRID_CELL);
-    const gy0 = Math.floor(p.y / GRID_CELL);
-    const gy1 = Math.floor((p.y + p.h) / GRID_CELL);
+    const b = coveredBox(p);
+    const gx0 = Math.floor(b.x / GRID_CELL);
+    const gx1 = Math.floor((b.x + b.w) / GRID_CELL);
+    const gy0 = Math.floor(b.y / GRID_CELL);
+    const gy1 = Math.floor((b.y + b.h) / GRID_CELL);
     if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64) {
       alwaysCheck.push(p);
       continue;
@@ -284,6 +285,26 @@ export function rotatedBox(r: { x: number; y: number; w: number; h: number }, de
   const t = (deg * Math.PI) / 180, c = Math.abs(Math.cos(t)), s = Math.abs(Math.sin(t));
   const w = r.w * c + r.h * s, h = r.w * s + r.h * c;
   return { x: r.x + r.w / 2 - w / 2, y: r.y + r.h / 2 - h / 2, w, h };
+}
+
+/** A world point in the axes of a rotated item (turned back about its centre), where its box is upright. */
+export function toItemAxes(r: { x: number; y: number; w: number; h: number }, deg: number | undefined, wx: number, wy: number): { x: number; y: number } {
+  if (!deg) return { x: wx, y: wy };
+  const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+  const v = toItemVector(deg, wx - cx, wy - cy);
+  return { x: cx + v.x, y: cy + v.y };
+}
+
+/** The same for a movement: how far it goes along the item's own axes. */
+export function toItemVector(deg: number | undefined, dx: number, dy: number): { x: number; y: number } {
+  if (!deg) return { x: dx, y: dy };
+  const t = (-deg * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t);
+  return { x: dx * c - dy * s, y: dx * s + dy * c };
+}
+
+/** The area an item covers on the map, rotation included. */
+function coveredBox(p: { x: number; y: number; w: number; h: number; node: MindNode }): { x: number; y: number; w: number; h: number } {
+  return rotatedBox(p, p.node.style.rotation);
 }
 
 /** On a frame's border or in its title strip, where a frame takes the pointer. */
@@ -408,6 +429,27 @@ export class Renderer {
    *  instead of never (a transient read error used to break a picture until restart). */
   private imageFailed = new Map<string, number>();
   private readonly IMAGE_RETRY_MS = 10_000;
+  /** How many times in a row a picture failed, by key (see markFailed). */
+  private imageFailures = new Map<string, number>();
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * A picture on screen could not be read. Nothing else asks for it until the
+   * next repaint, so one is scheduled for when it may be tried again — a few
+   * times only: a picture that is really gone must not repaint for ever.
+   */
+  private markFailed(key: string): void {
+    this.imageFailed.set(key, Date.now());
+    const tries = (this.imageFailures.get(key) ?? 0) + 1;
+    this.imageFailures.set(key, tries);
+    if (tries > 3 || !this.onRepaint) return;
+    // The latest failure decides: an earlier repaint would skip it.
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.sceneCacheKey = null;
+      this.onRepaint?.();
+    }, this.IMAGE_RETRY_MS + 50);
+  }
   private failedRecently(key: string): boolean {
     const at = this.imageFailed.get(key);
     if (at === undefined) return false;
@@ -480,7 +522,9 @@ export class Renderer {
     // 10% short is invisible, and spares near-square photos a full decode.
     const enough = Math.min(bucket, nat.w) * 0.9;
     const levelW = (longSide: number) => nat.w * Math.min(1, longSide / Math.max(nat.w, nat.h));
-    return { bucket, level: levelW(256) >= enough ? "small" : levelW(1024) >= enough ? "large" : "original" };
+    // Never wider than the picture itself: enlarging adds no detail, and a
+    // tall narrow one (200x2000 shown wide) cost 25 times its own memory.
+    return { bucket: Math.min(bucket, Math.max(1, Math.round(nat.w))), level: levelW(256) >= enough ? "small" : levelW(1024) >= enough ? "large" : "original" };
   }
   private assetStore: AssetStore;
   private onRepaint: (() => void) | null = null;
@@ -623,7 +667,8 @@ export class Renderer {
         const check = (p: Placed) => {
           if (p.visStamp === stamp) return;
           p.visStamp = stamp;
-          if (p.x + p.w >= minX && p.x <= maxX && p.y + p.h >= minY && p.y <= maxY) {
+          const b = coveredBox(p);
+          if (b.x + b.w >= minX && b.x <= maxX && b.y + b.h >= minY && b.y <= maxY) {
             p.visible = true;
             visiblePlaced.push(p);
             if (nodeImageIds(p.node).length > 0) visImg.add(p.node.id);
@@ -642,7 +687,8 @@ export class Renderer {
     }
 
     for (const p of placed) {
-      p.visible = all || (p.x + p.w >= minX && p.x <= maxX && p.y + p.h >= minY && p.y <= maxY);
+      const b = coveredBox(p);
+      p.visible = all || (b.x + b.w >= minX && b.x <= maxX && b.y + b.h >= minY && b.y <= maxY);
       if (p.visible) {
         visiblePlaced.push(p);
         if (nodeImageIds(p.node).length > 0) visImg.add(p.node.id);
@@ -738,9 +784,10 @@ export class Renderer {
       const m = measureNode(n, this.measurer, this.resolveImage ?? undefined);
       const x = n.position.x;
       const y = n.position.y;
+      const b = rotatedBox({ x, y, w: m.w, h: m.h }, n.style.rotation);
       const visible =
         state.showHidden === true ||
-        (x + m.w >= cx - vw / 2 - 40 && x <= cx + vw / 2 + 40 && y + m.h >= cy - vh / 2 - 40 && y <= cy + vh / 2 + 40);
+        (b.x + b.w >= cx - vw / 2 - 40 && b.x <= cx + vw / 2 + 40 && b.y + b.h >= cy - vh / 2 - 40 && b.y <= cy + vh / 2 + 40);
       out.push({ node: n, x, y, w: m.w, h: m.h, visible });
     };
 
@@ -1260,7 +1307,10 @@ export class Renderer {
     const viewMaxY = clipCss ? (clipCss.y + clipCss.h - oy) / s + 40 : state.camera.y + vh / 2 + 40;
     if (clipCss) {
       visiblePlaced = visiblePlaced.filter(
-        (p) => p.x + p.w >= viewMinX && p.x <= viewMaxX && p.y + p.h >= viewMinY && p.y <= viewMaxY
+        (p) => {
+          const b = coveredBox(p);
+          return b.x + b.w >= viewMinX && b.x <= viewMaxX && b.y + b.h >= viewMinY && b.y <= viewMaxY;
+        }
       );
     }
     /**
@@ -3927,6 +3977,7 @@ export class Renderer {
 
   /** Record a decoded bitmap in the cache and its per-image bucket index. */
   private cacheImageBitmap(key: string, imageId: string, bucket: number, bitmap: ImageBitmap): number {
+    this.imageFailures.delete(key);
     this.recordImageAvgColor(imageId, bitmap);
     const existing = this.imageCache.get(key);
     if (existing) {
@@ -4173,7 +4224,7 @@ export class Renderer {
         await Promise.all(group.map((item) => this.decodeOneFromBlob(item, blobs.get(item.imageId) ?? null)));
       } catch (e) {
         for (const item of group) {
-          this.imageFailed.set(item.key, Date.now());
+          this.markFailed(item.key);
           trace.mark("render", "render:image-decode", { assetId: item.imageId, level: item.level, bucket: item.bucket, error: String(e) });
           this.releaseInflight(item.key);
         }
@@ -4190,6 +4241,10 @@ export class Renderer {
     this.inflight.delete(key);
     if (bucket <= 256) this.inflightSmall = Math.max(0, this.inflightSmall - 1);
     else this.inflightLarge = Math.max(0, this.inflightLarge - 1);
+    // Refill now, not when the whole batch ends: one slow big picture held
+    // back every small one behind it. Small ones wait for half the slots to
+    // be free, so that they are still read from storage several at a time.
+    if (bucket > 256 || this.inflightSmall <= this.MAX_INFLIGHT_SMALL / 2) this.flushDecodeQueue();
   }
 
   private async decodeOneFromSource(
@@ -4201,7 +4256,7 @@ export class Renderer {
       const bitmap = await createImageBitmap(source, { resizeWidth: item.bucket, resizeQuality: "high" });
       this.finishDecode(item, bitmap, t0);
     } catch (e) {
-      this.imageFailed.set(item.key, Date.now());
+      this.markFailed(item.key);
       trace.mark("render", "render:image-decode", { assetId: item.imageId, level: item.level, bucket: item.bucket, error: String(e) });
     } finally {
       this.releaseInflight(item.key);
@@ -4215,7 +4270,7 @@ export class Renderer {
     const t0 = typeof performance !== "undefined" ? performance.now() : 0;
     try {
       if (!blob) {
-        this.imageFailed.set(item.key, Date.now());
+        this.markFailed(item.key);
         trace.mark("render", "render:image-decode", { assetId: item.imageId, level: item.level, bucket: item.bucket, error: "missing" });
         return;
       }
@@ -4225,7 +4280,7 @@ export class Renderer {
       const bitmap = await createImageBitmap(blob, { resizeWidth: item.bucket, resizeQuality: "high" });
       this.finishDecode(item, bitmap, t0);
     } catch (e) {
-      this.imageFailed.set(item.key, Date.now());
+      this.markFailed(item.key);
       trace.mark("render", "render:image-decode", { assetId: item.imageId, level: item.level, bucket: item.bucket, error: String(e) });
     } finally {
       this.releaseInflight(item.key);
@@ -4258,8 +4313,25 @@ export class Renderer {
     // that blurred frame (the camera has not moved, so renderScene takes the
     // "nothing changed" path) and every pan copies it on: zoomed-in pictures
     // stayed soft until the next edit.
-    this.sceneCacheKey = null;
-    this.onRepaint?.();
+    this.repaintForImage();
+  }
+
+  /** While more pictures are on their way the scene is redrawn for all that
+   *  arrived in this time together, not once for each. */
+  private readonly IMAGE_REPAINT_MS = 100;
+  private imageRepaintAt = -Infinity;
+  private imageRepaintTimer: ReturnType<typeof setTimeout> | null = null;
+  private repaintForImage(): void {
+    if (this.imageRepaintTimer) return;
+    const paint = (): void => {
+      this.imageRepaintTimer = null;
+      this.imageRepaintAt = Date.now();
+      this.sceneCacheKey = null;
+      this.onRepaint?.();
+    };
+    const wait = this.imageRepaintAt + this.IMAGE_REPAINT_MS - Date.now();
+    if (wait <= 0) paint();
+    else this.imageRepaintTimer = setTimeout(paint, wait);
   }
 
   /**
@@ -4700,11 +4772,13 @@ export class Renderer {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillStyle = theme.background;
-      const w = ctx.measureText(label).width + 10;
-      ctx.fillRect(mx - w / 2, my - 10, w, 20);
-      if (rel.id) this.relLabelRects.set(rel.id, { x: mx - w / 2, y: my - 10, w, h: 20 });
+      const lines = relLabelLines(label);
+      const w = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 10;
+      const h = relLabelHeight(lines.length);
+      ctx.fillRect(mx - w / 2, my - h / 2, w, h);
+      if (rel.id) this.relLabelRects.set(rel.id, { x: mx - w / 2, y: my - h / 2, w, h });
       ctx.fillStyle = color;
-      ctx.fillText(label, mx, my + 0.5);
+      lines.forEach((l, i) => ctx.fillText(l, mx, my + 0.5 + (i - (lines.length - 1) / 2) * REL_LABEL_LINE));
     }
     if (prof) prof.arrowsDrawMs += performance.now() - tD;
   }
@@ -5530,8 +5604,9 @@ export class Renderer {
       const S = Renderer.HIT_CELL;
       const cells = new Map<string, number[]>();
       placed.forEach((p, i) => {
-        for (let cx = Math.floor(p.x / S); cx <= Math.floor((p.x + p.w) / S); cx++) {
-          for (let cy = Math.floor(p.y / S); cy <= Math.floor((p.y + p.h) / S); cy++) {
+        const b = coveredBox(p);
+        for (let cx = Math.floor(b.x / S); cx <= Math.floor((b.x + b.w) / S); cx++) {
+          for (let cy = Math.floor(b.y / S); cy <= Math.floor((b.y + b.h) / S); cy++) {
             const k = `${cx},${cy}`;
             const list = cells.get(k);
             if (list) list.push(i);
@@ -5562,10 +5637,11 @@ export class Renderer {
       for (let k = count - 1; k >= 0; k--) {
         const p = placed[candidates ? candidates[k] : k];
         if (!p.visible || !!p.node.style.freeform !== background || skip?.(p.node.id)) continue;
-        if (worldX >= p.x && worldX <= p.x + p.w && worldY >= p.y && worldY <= p.y + p.h) {
+        const at = toItemAxes(p, p.node.style.rotation, worldX, worldY);
+        if (at.x >= p.x && at.x <= p.x + p.w && at.y >= p.y && at.y <= p.y + p.h) {
           // A frame takes the pointer only on its border and title strip; inside,
           // the canvas and the items under it answer.
-          if (p.node.style.frame && !onFrameEdge(p, worldX, worldY, state.camera.scale)) continue;
+          if (p.node.style.frame && !onFrameEdge(p, at.x, at.y, state.camera.scale)) continue;
           return p.node.id;
         }
       }
@@ -5593,7 +5669,7 @@ export class Renderer {
    * bottom-right corner of the node's image, same grab-box style as
    * hitTestResize. Only when the node has an image and is selected.
    */
-  hitTestImageResize(state: RenderState, worldX: number, worldY: number): string | null {
+  hitTestImageResize(state: RenderState, wx: number, wy: number): string | null {
     const hs = 12;
     const ids = new Set(state.selection);
     if (state.imageSel) ids.add(state.imageSel);
@@ -5606,7 +5682,8 @@ export class Renderer {
       if (state.editingId === id) continue;
       const p = placed.get(id);
       const rect = p ? this.selectedImageRect(state, p) : null;
-      if (!rect) continue;
+      if (!p || !rect) continue;
+      const { x: worldX, y: worldY } = toItemAxes(p, p.node.style.rotation, wx, wy);
       // The whole BORDER resizes, not just the bottom-right square. A 12-unit
       // corner is a hard target at any zoom, and the selected image already
       // draws a ring all the way round — so the ring is what the pointer can
@@ -5679,13 +5756,14 @@ export class Renderer {
   /** Like hitTestImage, but also reports WHICH slot was hit and its rect. */
   hitTestImageSlot(
     state: RenderState,
-    worldX: number,
-    worldY: number,
+    wx: number,
+    wy: number,
   ): { nodeId: string; slot: ImageSlot; rect: { x: number; y: number; w: number; h: number } } | null {
     const placed = this.visiblePlacedList(state);
     for (let i = placed.length - 1; i >= 0; i--) {
       const p = placed[i];
       if (isBarePicture(p.node)) continue;
+      const { x: worldX, y: worldY } = toItemAxes(p, p.node.style.rotation, wx, wy);
       if (worldX < p.x || worldX > p.x + p.w || worldY < p.y || worldY > p.y + p.h) continue;
       const items = this.imageSlots(p).items;
       for (const it of items) {
@@ -5711,14 +5789,15 @@ export class Renderer {
    */
   hitTestGalleryCell(
     state: RenderState,
-    worldX: number,
-    worldY: number,
+    wx: number,
+    wy: number,
   ): { nodeId: string; index: number; part: "picture" | "caption"; rect: { x: number; y: number; w: number; h: number } } | null {
     const placed = this.visiblePlacedList(state);
     for (let i = placed.length - 1; i >= 0; i--) {
       // A topic painted OVER a grid (an open chart note does exactly that)
       // owns the point: the cell under it is hidden, so it is not a target.
       const p = placed[i];
+      const { x: worldX, y: worldY } = toItemAxes(p, p.node.style.rotation, wx, wy);
       if (worldX < p.x || worldX > p.x + p.w || worldY < p.y || worldY > p.y + p.h) continue;
       if (!p.node.style.gallery && !p.node.style.freeform) return null;
       const { cells } = this.imageSlots(p);
@@ -5788,14 +5867,15 @@ export class Renderer {
     return null;
   }
 
-  hitTestResize(state: RenderState, worldX: number, worldY: number): { id: string; side: "left" | "right" } | null {
+  hitTestResize(state: RenderState, wx: number, wy: number): { id: string; side: "left" | "right" } | null {
     // Placed once, for the same reason as hitTestImageResize above.
     const placed = this.placedById(state);
     for (const id of state.selection) {
       if (state.editingId === id) continue;
       const p = placed.get(id);
       const rect = p ? { x: p.x, y: p.y, w: p.w, h: p.h } : null;
-      if (!rect) continue;
+      if (!p || !rect) continue;
+      const { x: worldX, y: worldY } = toItemAxes(p, p.node.style.rotation, wx, wy);
       const hs = sideHandleSize(rect) * (12 / 9); // grab box slightly larger than the drawn handle
       const hy = rect.y + rect.h / 2 - hs / 2;
       for (const side of ["left", "right"] as const) {
@@ -5865,6 +5945,11 @@ export class Renderer {
   }
 
   dispose(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    if (this.imageRepaintTimer) clearTimeout(this.imageRepaintTimer);
+    this.imageRepaintTimer = null;
+    this.onRepaint = null;
     this.quizMarkerCache=null;
     this.connectorBatchCache = null;
     this.branchColorCache = null;
@@ -5894,7 +5979,13 @@ export class Renderer {
     this.textBytes = 0;
   }
 
-  exportPng(state: RenderState, transparent = false, maxSize = 8192): HTMLCanvasElement {
+  /**
+   * The whole map as one picture. Its images are decoded first: the paint
+   * itself never waits for one, so whatever was not on screen came out blank.
+   * Call it on a renderer of its own — the editor's would close bitmaps this
+   * one is still waiting to draw.
+   */
+  async exportPng(state: RenderState, transparent = false, maxSize = 8192): Promise<HTMLCanvasElement> {
     const bounds = this.exportBounds(state);
     const bw = Math.max(1, Math.ceil(bounds.maxX - bounds.minX));
     const bh = Math.max(1, Math.ceil(bounds.maxY - bounds.minY));
@@ -5903,7 +5994,8 @@ export class Renderer {
     canvas.width = Math.max(1, Math.ceil(bw * scale));
     canvas.height = Math.max(1, Math.ceil(bh * scale));
     const ctx = canvas.getContext("2d")!;
-    const theme = THEMES[state.themeName];
+    const theme = state.background ? { ...THEMES[state.themeName], background: state.background } : THEMES[state.themeName];
+    for (const p of this.placedNodes({ ...state, showHidden: true })) await this.preloadNodeImages(p, scale);
     if (!transparent) {
       ctx.fillStyle = theme.background;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -5915,15 +6007,19 @@ export class Renderer {
     const liveCtx = this.ctx;
     const liveScale = this.curScale;
     const liveDpr = this.dpr;
+    const liveFlags = this.curFlags;
     this.ctx = ctx;
     this.curScale = scale;
     this.dpr = 1;
+    // Every picture and label in full, however small: this is not a far zoom.
+    this.curFlags = { ...getVisualFlags(), lod: false };
     try {
       this.paintFull(ctx, state, theme);
     } finally {
       this.ctx = liveCtx;
       this.curScale = liveScale;
       this.dpr = liveDpr;
+      this.curFlags = liveFlags;
     }
     return canvas;
   }
@@ -5951,12 +6047,13 @@ export class Renderer {
     for (const p of all) if (p.node.style.freeform) this.drawFreeform(theme, p, state, true);
     this.drawGroupFills({ ...state, showHidden: true, camera: { ...state.camera, scale: 1 } }, byId);
     // Diagram arrows (both ends in a canvas) go over the boxes, as on screen.
-    const inCanvas = (rel: Relationship): boolean => !!freeformOwner(state.sheet, rel.fromId) && !!freeformOwner(state.sheet, rel.toId);
+    const inCanvas = (rel: Relationship): boolean => !!endpointFreeformOwner(state.sheet, rel.fromId) && !!endpointFreeformOwner(state.sheet, rel.toId);
+    const geo = state.sheet.boundaries.length > 0 ? this.groupGeometry({ ...state, showHidden: true }, byId) : undefined;
     const paintRels = (over: boolean): void => {
       for (const rel of state.sheet.relationships) {
         if (inCanvas(rel) !== over) continue;
-        const a = byId.get(rel.fromId);
-        const b = byId.get(rel.toId);
+        const a = this.relEndBox(state, rel.fromId, byId, geo);
+        const b = this.relEndBox(state, rel.toId, byId, geo);
         if (a && b) this.drawRelationship(theme, a, b, rel, rel.color ?? this.relDefaultColor(theme, state.sheet, rel), false, this.relEnv(state, rel));
       }
     };

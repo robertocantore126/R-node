@@ -45,7 +45,7 @@ describe("image worker import",()=>{
     expect(bitmap).toHaveBeenCalledTimes(3);
     expect(bitmap).toHaveBeenNthCalledWith(1,blob,{resizeWidth:64,resizeQuality:"low"});
     expect(bitmap).toHaveBeenNthCalledWith(2,blob,{resizeWidth:1024,resizeHeight:512,resizeQuality:"high"});
-    expect(bitmap).toHaveBeenNthCalledWith(3,blob,{resizeWidth:256,resizeHeight:128,resizeQuality:"high"});
+    expect(bitmap).toHaveBeenNthCalledWith(3,resized,{resizeWidth:256,resizeHeight:128,resizeQuality:"high"});
   });
 
   it("swaps the header size of a JPEG the browser draws rotated (EXIF orientation)",async()=>{

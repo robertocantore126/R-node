@@ -78,7 +78,7 @@ import { unzlibSync, zlibSync } from "fflate";
 import { buildReport, publishReport, type ExportReport } from "./report";
 import type { MindNode, Relationship, Sheet, TextRun } from "../core/types";
 import { nodeRuns, OWN_LABEL_LINE, OWN_LABEL_PAD, wrapPlainLines } from "../core/text";
-import { headLen, headShape, relationshipRoute, relHeads, relWidth, routeEnv, routeYRange, type HeadShape, type RelRoute, type RouteEnv } from "../layout/relationship";
+import { headLen, headShape, relationshipRoute, relHeads, relLabelHeight, relLabelLines, REL_LABEL_LINE, relWidth, routeEnv, routeYRange, type HeadShape, type RelRoute, type RouteEnv } from "../layout/relationship";
 import {
   FONT_STACK,
   GALLERY_CAPTION_LINE_H,
@@ -1084,6 +1084,16 @@ export async function sheetToPdf(sheet: Sheet, opts: PdfExportOptions): Promise<
     arrowHead(cmds, headShape(heads.end, route.end.from, route.end.tip, len), fr);
     arrowHead(cmds, headShape(heads.start, route.start.from, route.start.tip, len), fr);
     cmds.push("0 j");
+    if (rel.label) {
+      // The label chip, as the canvas paints it: on the background, centred.
+      const lines = relLabelLines(rel.label);
+      const widths = lines.map((l) => advance(winAnsiText(l), true, false, 12));
+      const w = Math.max(...widths) + 10, h = relLabelHeight(lines.length);
+      const x = route.mid.x, y = route.mid.y;
+      cmds.push("q", `${rgb(opts.background ?? "#ffffff")} rg`, `${f(fr.X(x - w / 2))} ${f(fr.Y(y + h / 2))} ${f(w * fr.s)} ${f(h * fr.s)} re f`, "Q");
+      lines.forEach((l, i) => plainText(cmds, l, x - widths[i] / 2, y + (i - (lines.length - 1) / 2) * REL_LABEL_LINE + 12 * 0.35, 12, color, fr, true, w));
+      ops += 4;
+    }
   };
 
   // -------------------------------------------------------------------------
